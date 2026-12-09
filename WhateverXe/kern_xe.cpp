@@ -7287,7 +7287,7 @@ uint32_t XE::wrapDisplay13DPLightUp(void *controller,void *fb,void *path,const v
 uint32_t XE::wrapDisplay13DPLaneMask(void *port) {
     auto s=callbackXE;auto object=static_cast<OSObject *>(port);
     auto config=object && object->getMetaClass()->getClassSize()>=0x580?Display13FBMemory::field<uint32_t *>(port,0x548):nullptr;
-    if(!config || config[0]>=7 || !(s->adlnOutputWiring.dp&(1U<<config[0])))
+    if(!config || config[0]<3 || config[0]>=7 || !(s->adlnOutputWiring.dp&(1U<<config[0])))
         return FunctionCast(wrapDisplay13DPLaneMask,s->orgDisplay13DPLaneMask)(port);
     auto &c=display13FBPower;if(!c.lock)return 0;IOLockLock(c.lock);
     const auto ddi=display13TCTarget(object);bool ok=false;
@@ -7299,7 +7299,7 @@ uint32_t XE::wrapDisplay13DPLaneMask(void *port) {
 void XE::wrapDisplay13DPPhyGating(void *port,bool gate) {
     auto s=callbackXE;auto object=static_cast<OSObject *>(port);
     auto config=object && object->getMetaClass()->getClassSize()>=0x580?Display13FBMemory::field<uint32_t *>(port,0x548):nullptr;
-    if(!config || config[0]>=7 || !(s->adlnOutputWiring.dp&(1U<<config[0]))) {
+    if(!config || config[0]<3 || config[0]>=7 || !(s->adlnOutputWiring.dp&(1U<<config[0]))) {
         FunctionCast(wrapDisplay13DPPhyGating,s->orgDisplay13DPPhyGating)(port,gate);return;
     }
     auto &c=display13FBPower;if(!c.lock)return;IOLockLock(c.lock);

@@ -129,5 +129,15 @@ int main(){
   map.regs[p.laneAssignment()]=3U<<(8*(p.tc&1));map.regs[p.pinAssignment()]=4U<<(4*(p.tc&1));
   assert(mode.connect(io,who,obj,d,3).status==Status::Complete&&mode.lanes.mask==3&&io.owned(d));
  }
+ // Combo A DP (e.g. -wex-adlp-edp with dp=0x79) must pass through to native PHY gating without faulting TC clocks.
+ {
+  static unsigned nativeGateCalls=0;
+  instance.orgDisplay13DPPhyGating=reinterpret_cast<uintptr_t>(+[](void*,bool){++nativeGateCalls;});
+  instance.adlnOutputWiring.dp=0x79;instance.adlnOutputWiring.typeC=0x78;
+  display13FBPower.clockFaulted=false;
+  OSObject comboPort;unsigned cfg[6]={0};put(comboPort.bytes,0x548,cfg);put(comboPort.bytes,0x120,0U);
+  XE::wrapDisplay13DPPhyGating(&comboPort,false);XE::wrapDisplay13DPPhyGating(&comboPort,true);
+  assert(nativeGateCalls==2 && !display13FBPower.clockFaulted);
+ }
  puts("PASS real TC owner IO: lost HPD/mode/assignment, retained identity and power, clock stop then mode release, new orientation on reconnect");
 }
