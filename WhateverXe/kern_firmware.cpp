@@ -1,4 +1,5 @@
 #include "kern_xe.hpp"
+#include "kern_dsi_math.hpp"
 #include "kern_display13_firmware.hpp"
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -11,9 +12,19 @@ static void publishBytes(IOPCIDevice *pci,const char *key,const void *bytes,unsi
 // Firmware is read once, before topology/hook selection. No PCI BAR/ROM scan,
 // power acquisition, or MMIO probing occurs here. Explicit properties win later.
 void XE::xelpReadFirmware(IOPCIDevice *pci) {
+    captureFirmware(pci,xeProfile);
+}
+
+void XE::captureFirmware(IOPCIDevice *pci,const XELP::Profile &profile) {
     // Wiring is needed by framebuffer-only profiles before Render is admitted.
-    if(!pci || !xeProfile.displayAdmitted())return;
-    display13PanelDP=xeProfile.mobileDisplay13() && checkKernelArgument("-wex-adlp-edp");
+    if(!pci || !profile.displayAdmitted())return;
+    display13PanelDP=profile.mobileDisplay13() && checkKernelArgument("-wex-adlp-edp");
+    // Registry IDs identify the physical owner for this boot without retaining
+    // a borrowed DeviceInfo pointer. Never replace a valid early snapshot with
+    // a later missing/reclaimed OpRegion, or reuse it for a different device.
+    const auto owner=pci->getRegistryEntryID();
+    if(owner && firmwareOwnerID==owner && firmwareFamily==profile.family && firmwarePorts.valid())return;
+    firmwarePorts={};firmwareOwnerID=0;
     const uint32_t asls=pci->configRead32(0xFC);
     uint32_t source=0;
     if(asls && asls<=0xFFFFE000U) {
@@ -26,6 +37,7 @@ void XE::xelpReadFirmware(IOPCIDevice *pci) {
                 // Preserve existing diagnostics for collectors.
                 pci->setProperty("TGLASLS",asls,32);
                 publishBytes(pci,"TGLOpRegion",bytes,8192);
+                const auto identity=XELP::VBT::panelEDID(bytes,8192);
                 if(region.address) {
                     auto vbtMemory=IOMemoryDescriptor::withPhysicalAddress(region.address,region.bytes,kIODirectionIn);
                     auto vbtMap=vbtMemory ? vbtMemory->map(kIOMapReadOnly) : nullptr;
@@ -33,7 +45,7 @@ void XE::xelpReadFirmware(IOPCIDevice *pci) {
                         const auto data=reinterpret_cast<const void *>(vbtMap->getVirtualAddress());
                         // Raw firmware table for diagnosis, published even when admission rejects it.
                         publishBytes(pci,"WhateverXeVBTRaw",data,region.bytes);
-                        firmwarePorts=XELP::VBT::parse(data,region.bytes,xeProfile.family,display13PanelDP);
+                        firmwarePorts=XELP::VBT::parse(data,region.bytes,profile.family,identity,display13PanelDP);
                         if(firmwarePorts.valid()){source=2;publishBytes(pci,"TGLVBT",data,firmwarePorts.bytes);}
                     }
                     if(vbtMap)vbtMap->release();
@@ -41,7 +53,7 @@ void XE::xelpReadFirmware(IOPCIDevice *pci) {
                 }
                 if(!firmwarePorts.valid()) {
                     if(!region.address)publishBytes(pci,"WhateverXeVBTRaw",bytes+0x400,region.inlineBytes);
-                    const auto embedded=XELP::VBT::parse(bytes+0x400,region.inlineBytes,xeProfile.family,display13PanelDP);
+                    const auto embedded=XELP::VBT::parse(bytes+0x400,region.inlineBytes,profile.family,identity,display13PanelDP);
                     if(embedded.valid()) {
                         firmwarePorts=embedded;source=1;
                         publishBytes(pci,"TGLVBT",bytes+0x400,firmwarePorts.bytes);
@@ -66,5 +78,24 @@ void XE::xelpReadFirmware(IOPCIDevice *pci) {
         uint32_t edp[]={1,firmwarePorts.duplicates,XELP::VBT::display13PanelDP(firmwarePorts),
             panel.backlightValid,panel.pwmPresent,panel.backlightType,panel.controller};
         pci->setProperty("WEXADLPPanelDP",edp,sizeof(edp));
+    }
+    if(firmwarePorts.valid()){firmwareOwnerID=owner;firmwareFamily=profile.family;}
+    if(checkKernelArgument("-wex-dsi-audit")) {
+        // Synchronous audit of the existing copied firmware property. Never
+        // retain borrowed sequence pointers, acquire power, or authorize IO.
+        const auto vbt=OSDynamicCast(OSData,pci->getProperty("TGLVBT"));
+        const auto profile=XELP::DSI::parseProfile({vbt?static_cast<const uint8_t *>(vbt->getBytesNoCopy()):nullptr,
+            vbt?vbt->getLength():0U},true);
+        const auto link=XELP::DSI::linkPlan(profile);
+        uint32_t audit[]={1,static_cast<uint32_t>(profile.status),profile.bdbTailQuirk,
+            profile.version,profile.checksum,profile.panel,profile.lanes,
+            profile.mode.width,profile.mode.height,profile.mode.clockKHz,profile.mode.htotal(),profile.mode.vtotal(),
+            profile.pwmHz,profile.minimum,profile.brightness,profile.precision,
+            profile.sequences.packets,profile.sequences.delays,profile.sequences.gpios,
+            uint32_t(profile.sequences.delayUs),uint32_t(profile.sequences.delayUs>>32),
+            profile.ppsUs[0],profile.ppsUs[1],profile.ppsUs[2],profile.ppsUs[3],profile.ppsUs[4],
+            link.valid,link.afeKHz,link.portKHz,link.escapeDivider,link.phyEscapeDivider,
+            link.clockTiming,link.dataTiming};
+        publishBytes(pci,"WEXDSIFirmwareAudit",audit,sizeof(audit));
     }
 }

@@ -3,6 +3,7 @@
 #ifndef KERN_DISPLAY13_BOOT_HPP
 #define KERN_DISPLAY13_BOOT_HPP
 #include "kern_alderlake_n.hpp"
+#include "kern_dsi_readout.hpp"
 #include "kern_xelp_gop_stop.hpp"
 #include "kern_display13_fb_irq.hpp"
 #include "kern_display13_fb_topology.hpp"
@@ -26,7 +27,7 @@ template<class IO> bool reservedPrefix(IO &io,const AlderLakeN::DisplayReadout &
     const auto stable=[&] {
         return AlderLakeN::bootGeometryUnchanged(io,display,plan.pipe) &&
             (ddi<3 || (tc && tc->unchanged(io))) &&
-            (protocol!=AlderLakeN::GOPProtocol::DP || AlderLakeN::dpSourceUnchanged(io,display,plan.pipe,ddi,0,tc));
+            (protocol==AlderLakeN::GOPProtocol::TMDS || AlderLakeN::dpSourceUnchanged(io,display,plan.pipe,ddi,0,tc,protocol==AlderLakeN::GOPProtocol::EDP));
     };
     if(!stable())return false;
     for(unsigned i=0;i<memory.bytes/4096;++i)
@@ -50,29 +51,32 @@ struct Result {
     uint32_t version {1};Status status {Status::Unavailable};
     uint32_t stage {},writes {},before {},after {},lastReg {},expected {},observed {},framesBefore {},framesAfter {};
 };
-// Firmware can leave ownership on a selected fixed TC port that has no GOP.
+// Firmware can leave ownership on a selected direct TC port that has no GOP.
 // Linux intel_tc_port_sanitize_mode disconnects unused PHYs. Here admit only
-// the already-cold case: disabled/idle buffer, stopped/gated PLL and clocks,
+// the already-cold case: disabled/idle buffer, stopped PLL and clock source,
 // no transcoder route and no AUX command. Do not stop an unclassified link.
 struct UnusedTCResult {
     uint32_t version {1};Status status {Status::Unavailable};
     uint32_t cleared {},writes {},ddi {},buffer {},ready {},clock {},pll {},gate {};
 };
 template<class IO> UnusedTCResult releaseUnusedTC(IO &io,const AlderLakeN::DisplayReadout &boot,
-                                                bool admitted,const Display13HDMIWiring &w) {
+                                                bool admitted,const Display13HDMIWiring &w,const XELP::DSI::Readout *dsi=nullptr) {
     UnusedTCResult r;
     if(!admitted)return r;
     r.status=Status::Topology;
-    if(boot.status!=AlderLakeN::ReadoutStatus::Complete || boot.activePipes!=1 ||
+    if((w.dsi && !dsi) || boot.status!=AlderLakeN::ReadoutStatus::Complete || boot.activePipes!=(dsi?0U:1U) ||
+       (dsi && (w.dsi!=1 || dsi->identity.pipe!=0 || !XELP::DSI::sourceUnchanged(io,*dsi))) ||
        !(boot.poweredPipes&1) || !Display13FBTopology::multiOutputWiring(w))return r;
     uint32_t power=0,auxPower=0;
     if(!AlderLakeN::value(boot,0x45404,power) || (power&5)!=5 ||
        !AlderLakeN::value(boot,0x45444,auxPower))return r;
+    uint32_t gated=0;
     const auto stable=[&] {
+        if(dsi && !XELP::DSI::sourceUnchanged(io,*dsi))return false;
         for(unsigned i=0;i<boot.count;++i) {
             const auto x=boot.registers[i];
             if(x.offset==0x4500C || x.offset==0x70040 || x.offset==0x71040 || x.offset==0x72040)continue;
-            if(io.read(x.offset)!=x.value)return false;
+            if(io.read(x.offset)!=(x.offset==Display13TC::Clock::Gate ? x.value|gated : x.value))return false;
         }
         return true;
     };
@@ -93,12 +97,21 @@ template<class IO> UnusedTCResult releaseUnusedTC(IO &io,const AlderLakeN::Displ
         r.ready=io.read(port.ready);r.clock=io.read(port.clock);r.pll=io.read(port.pll);
         r.gate=io.read(Display13TC::Clock::Gate);
         const auto aux=0x64310+0x100*(d-3);
-        if((r.buffer&0x800000C0U)!=0xC0 || r.ready==UINT32_MAX || (r.ready&7)!=4 ||
+        if((r.buffer&0x800000C0U)!=0xC0 || !(r.ready&4) ||
+           !Display13TC::Port::modeMatches(r.ready,(w.typeC&(1U<<d))?3:4) ||
            r.clock==UINT32_MAX || (r.clock&0xF0000000U) || r.pll==UINT32_MAX || (r.pll&0xCC000000U) ||
-           r.gate==UINT32_MAX || !(r.gate&Display13TC::Clock::gateBit(d-3)) ||
+           r.gate==UINT32_MAX ||
            ((auxPower&(1U<<(2*d))) && (!io.readable(aux) || (io.read(aux)&0x80000000U))))return r;
         if(!stable() || io.read(port.buffer)!=r.buffer || io.read(port.ready)!=r.ready ||
            io.read(port.clock)!=r.clock || io.read(port.pll)!=r.pll) {r.status=Status::PeerChanged;return r;}
+        // Some firmware leaves only the unused mux gate open. With no
+        // route, clock source, running PLL or buffer, close that gate before
+        // returning ownership. Preserve every peer selector/gate bit.
+        const auto bit=Display13TC::Clock::gateBit(d-3);
+        if(!(r.gate&bit)) {
+            io.write(Display13TC::Clock::Gate,r.gate|bit);++r.writes;gated|=bit;
+            if(io.read(Display13TC::Clock::Gate)!=(r.gate|bit) || !stable()) {r.status=Status::Readback;return r;}
+        }
         io.write(port.buffer,r.buffer&~64U);++r.writes;
         if(io.read(port.buffer)!=(r.buffer&~64U) || !stable() || io.read(port.clock)!=r.clock ||
            io.read(port.pll)!=r.pll) {r.status=Status::Readback;return r;}
@@ -107,16 +120,25 @@ template<class IO> UnusedTCResult releaseUnusedTC(IO &io,const AlderLakeN::Displ
     r.status=Status::Complete;return r;
 }
 
+// Caller-owned storage keeps snapshots and per-port witnesses off the nested
+// kernel bootstrap stack. The input remains live until the last peer check.
+struct NormalizeScratch {
+    AlderLakeN::DisplayReadout after;
+    Display13TC::Boot tc[3];
+};
 template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boot,bool admitted,
-                                    const Display13HDMIWiring &w,const XELPMemory::Layout &memory) {
+                                    const Display13HDMIWiring &w,const XELPMemory::Layout &memory,
+                                    NormalizeScratch &scratch,const XELP::DSI::Readout *dsi=nullptr) {
     Result r;r.before=boot.activePipes;
-    if(!admitted)return r;
+    if(!admitted || &boot==&scratch.after)return r;
     r.status=Status::Topology;
     const auto active=boot.activePipes;
-    if(!memory.valid || !Display13FBTopology::multiOutputWiring(w) || boot.status!=AlderLakeN::ReadoutStatus::Complete ||
-       !(active&1) || active==1 || (active&~7U) || (active&~boot.poweredPipes))return r;
+    if(w.panel || !memory.valid || !Display13FBTopology::multiOutputWiring(w) || boot.status!=AlderLakeN::ReadoutStatus::Complete ||
+       (dsi ? (w.dsi!=1 || !active || (active&1) || dsi->identity.pipe!=0 || !XELP::DSI::sourceUnchanged(io,*dsi))
+            : (w.dsi || !(active&1) || active==1)) || (active&~7U) || (active&~boot.poweredPipes))return r;
     uint32_t ports[3] {},clocks[3] {},transport[3] {},used=0,dpPipes=0;
-    Display13TC::Boot tc[3];
+    auto &tc=scratch.tc;
+    for(auto &port:tc)port={};
     uint32_t power=0,ddiPower=0,auxPower=0,gate=0;
     if(!AlderLakeN::value(boot,0x45404,power) || !AlderLakeN::value(boot,0x45454,ddiPower) ||
        !AlderLakeN::value(boot,0x45444,auxPower) ||
@@ -126,7 +148,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
     for(unsigned p=0;p<3;++p)if(boot.poweredPipes&(1U<<p)) {
         const auto bank=p*0x1000;uint32_t v=0;
         if(!AlderLakeN::value(boot,0x70080+bank,v) || (v&63))return r;
-        for(unsigned n=(active&(1U<<p)) ? 1 : 0;n<5;++n)
+        for(unsigned n=((active&(1U<<p)) || (dsi && !p)) ? 1 : 0;n<(dsi ? 7U : 5U);++n)
             if(!AlderLakeN::value(boot,0x70180+bank+n*0x100,v) || (v&0x80000000))return r;
         for(unsigned d=0;d<3;++d) {
             const auto reg=Display13FBIRQ::DSBControl(p,d);
@@ -139,10 +161,12 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         uint32_t ctl=0,trans=0,surface=0,live=0;
         if(!AlderLakeN::value(boot,0x70180+bank,ctl) || !AlderLakeN::value(boot,0x60400+bank,trans))return r;
         const auto port=Display13FBTopology::bootDDI(w,trans,true);
-        if(port>=7 || (used&(1U<<port)))return r;
+        if(port>=7 || (used&(1U<<port)) || (dsi && (port<3 || !(w.typeC&(1U<<port)))))return r;
         const bool dp=((trans>>24)&7)==2;
         if(port>=3) {
-            tc[p]=Display13TC::Boot::capture(io,true,port,p,dp);
+            const bool alt=dsi && (w.typeC&(1U<<port));
+            if(alt && !dp)return r;
+            tc[p]=Display13TC::Boot::capture(io,true,port,p,dp && !alt,alt ? 3 : 4);
             if(!tc[p].valid() || tc[p].power!=power || tc[p].ddiPower!=ddiPower)return r;
             // A powered AUX controller must be idle before its PHY can be
             // returned. An unpowered controller cannot have an active command.
@@ -156,7 +180,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         }
         ports[p]=port;used|=1U<<port;
         uint32_t stride=0,size=0,position=0,offset=0,ht=0,vt=0,conf=0;
-        if(((trans>>20)&7) || !AlderLakeN::value(boot,0x70188+bank,stride) ||
+        if(!XELPGeometry::rgbLinkDepth(trans) || !AlderLakeN::value(boot,0x70188+bank,stride) ||
            !AlderLakeN::value(boot,0x70190+bank,size) || !AlderLakeN::value(boot,0x7018C+bank,position) ||
            !AlderLakeN::value(boot,0x701A4+bank,offset) || !AlderLakeN::value(boot,0x60000+bank,ht) ||
            !AlderLakeN::value(boot,0x6000C+bank,vt) || !AlderLakeN::value(boot,0x70008+bank,conf) ||
@@ -182,7 +206,8 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
     const auto peer=[&] {
         // These are borrowed firmware requests. Keep them unchanged, including
         // the stopped output's requests; native leases own subsequent changes.
-        if(io.read(0x45404)!=power || io.read(0x45454)!=ddiPower || io.read(0x45444)!=auxPower)return false;
+        if(io.read(0x45404)!=power || io.read(0x45454)!=ddiPower || io.read(0x45444)!=auxPower ||
+           (dsi && !XELP::DSI::sourceUnchanged(io,*dsi)))return false;
         for(unsigned p=0;p<3;++p)if((active&(1U<<p)) && !(parked&(1U<<p)) && p!=current)
             if(io.read(0x46140+4*p)!=clocks[p])return false;
         for(unsigned i=0;i<boot.count;++i) {
@@ -298,7 +323,7 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
                 }
             } access{io,tc[p],r,peer,write};
             const auto owner=reinterpret_cast<uintptr_t>(&io),object=reinterpret_cast<uintptr_t>(&tc[p]);
-            if(access.ownership.acquire(access,owner,object,ports[p],true).status!=Display13TC::Status::Complete ||
+            if(access.ownership.acquire(access,owner,object,ports[p],true,tc[p].mode).status!=Display13TC::Status::Complete ||
                !Display13TC::Clock::disable(access,tc[p].port) ||
                access.ownership.release(access,owner,object,ports[p]).status!=Display13TC::Status::Complete) {
                 if(r.status!=Status::PeerChanged)r.status=Status::Readback;return r;
@@ -309,9 +334,73 @@ template<class IO> Result normalize(IO &io,const AlderLakeN::DisplayReadout &boo
         parked|=1U<<p;
     }
     current=UINT32_MAX;
-    const auto after=AlderLakeN::readDisplay(io,true);r.after=after.activePipes;
-    if(after.status!=AlderLakeN::ReadoutStatus::Complete || after.activePipes!=1 || !peer()) {r.status=Status::PeerChanged;return r;}
+    auto &after=scratch.after;AlderLakeN::readDisplay(io,true,after);r.after=after.activePipes;
+    if(after.status!=AlderLakeN::ReadoutStatus::Complete || after.activePipes!=(dsi?0U:1U) || !peer()) {r.status=Status::PeerChanged;return r;}
     r.stage=7;r.status=Status::Complete;return r;
 }
+// Preserve the DSI link and the firmware allocation. Once the TC peers have
+// drained, remove the primary pipe scaler and present that same (possibly
+// smaller) linear plane on the native canvas until the driver owns a full
+// panel-sized backing. Never enlarge the firmware plane's memory footprint.
+template<class IO> Result normalizeDSIMirror(IO &io,const AlderLakeN::DisplayReadout &boot,
+    bool admitted,const Display13HDMIWiring &w,const XELPMemory::Layout &memory,
+    const XELP::DSI::Profile &profile,NormalizeScratch &scratch) {
+    Result r;r.before=boot.activePipes;
+    if(!admitted || !profile.valid() || !memory.reservationKnown ||
+       boot.status!=AlderLakeN::ReadoutStatus::Complete || !(boot.poweredPipes&1) ||
+       !boot.activePipes || (boot.activePipes&~6U) || w.dsi!=1)return r;
+    r.status=Status::Topology;r.stage=10;
+    const auto get=[&](uint32_t reg){uint32_t v;return AlderLakeN::value(boot,reg,v)?v:UINT32_MAX;};
+    if(!io.readable(0x51004) || !io.readable(0x45404) || io.read(0x45404)!=get(0x45404))return r;
+    const auto ref=io.read(0x51004)>>29;
+    const uint32_t refs[]={24000,19200,38400};if(ref>=3)return r;
+    auto link=XELP::DSI::decodeReadout([&](uint32_t reg,uint32_t &v){
+        if(!io.readable(reg))return false;v=io.read(reg);return true;
+    },refs[ref]);
+    if(link.identity.pipe!=0 || !link.matches(profile) || !XELP::DSI::sourceUnchanged(io,link) ||
+       !io.readable(0x7B808) || (io.read(0x7B808)&0xC0000000U))return r;
+    r.stage=11;
+    const auto control=get(0x70180),surface=get(0x7019C);
+    const auto g=XELPGeometry::linear(control,get(0x70188),get(0x70190),get(0x7018C),get(0x701A4));
+    const auto width=(link.htotal&65535)+1,height=(link.vtotal&65535)+1;
+    if(!AlderLakeN::bootGeometry(boot,0,g,link.htotal,link.vtotal) ||
+       get(0x6001C)!=((g.width-1)<<16|(g.height-1)) || !memory.range(surface,g.bytes,true) ||
+       surface!=get(0x701AC) || (get(0x60400)&(1U<<31)) || (get(0x70008)&0xC0000000U))return r;
+    uint32_t scaler=0;
+    for(unsigned i=0;i<2;++i)if(get(0x68180+i*0x100)&(1U<<31)) {
+        scaler=0x68170+i*0x100;
+        if(g.width==width && g.height==height)return r;
+    }
+    // Reject other consumers on any powered pipe before touching any of them.
+    for(unsigned p=0;p<3;++p)if(boot.poweredPipes&(1U<<p)) {
+        if((get(0x78000+0x200*p)&0xF0300000U) || (get(0x78004+0x200*p)&0x80008000U))return r;
+    }
+    if(!io.readable(0x800000+8*(memory.bytes/4096)-1))return r;
+    for(unsigned i=0;i<memory.bytes/4096;++i)
+        if(io.readPTE(0x800000+8*i)!=memory.pte(uint64_t(i)*4096))return r;
+    r=normalize(io,boot,true,w,memory,scratch,&link);
+    if(r.status!=Status::Complete || !scaler)return r;
+    r.stage=12;r.status=Status::Readback;
+    const auto stable=[&] {return XELP::DSI::sourceUnchanged(io,link);};
+    const auto frames=[&]() {
+        const auto first=io.read(0x70040);
+        return first!=UINT32_MAX && XELPGOP::poll(io,stable,[&](uint32_t v){
+            return uint32_t(v-first)>=2 && uint32_t(v-first)<0x10000000U;
+        },0x70040,r.framesAfter,r.status,Status::PeerChanged,false);
+    };
+    const auto write=[&](uint32_t reg,uint32_t value) {
+        r.lastReg=reg;r.expected=value;io.write(reg,value);++r.writes;
+        r.observed=io.read(reg);return r.observed==value;
+    };
+    if(!stable() || !AlderLakeN::bootGeometryUnchanged(io,boot,0) ||
+       io.read(0x70180)!=control || io.read(0x701AC)!=surface || !frames())return r;
+    if(!write(0x70180,control&~(1U<<31)) || !write(0x7019C,surface) || !frames())return r;
+    if(!write(scaler+0x10,0) || !write(scaler,0) || !write(scaler+4,0) ||
+       !write(0x6001C,((width-1)<<16)|(height-1)) || !frames() ||
+       !write(0x70180,control) || !write(0x7019C,surface) || !frames() ||
+       io.read(0x701AC)!=surface)return r;
+    r.stage=13;r.status=Status::Complete;return r;
+}
+
 }
 #endif

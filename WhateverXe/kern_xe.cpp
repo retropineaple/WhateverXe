@@ -1,6 +1,10 @@
 #include "kern_display13_color.hpp"
 #include <mach/clock.h>
 #include <kern/thread_call.h>
+#include <IOKit/IOMessage.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/graphics/IOGraphicsTypes.h>
 //
 //  kern_xe.cpp
 //  WhateverGreen
@@ -8,14 +12,26 @@
 //  Copyright © 2018 vit9696. All rights reserved.
 //
 
+#include "kern_dsi_native_cache.hpp"
+#include "kern_dsi_native_backing.hpp"
+#include "kern_dsi_native_mode.hpp"
 #include "kern_xe.hpp"
 #include "kern_framebuffer_donor.hpp"
 #include "kern_xelp_os.hpp"
+#include "kern_xelp_call_target.hpp"
+#include "kern_tgl_vdenc.hpp"
+#include "kern_xelp_native_placement.hpp"
+#include <Headers/kern_disasm.hpp>
+#include <Headers/kern_crypto.hpp>
 #include "kern_alderlake_n.hpp"
 #include "kern_xelp_device.hpp"
 #include "kern_xelp_memory_layout.hpp"
 #include "kern_xelp_forcewake_irq.hpp"
 #include "kern_display13_boot.hpp"
+#include "kern_display13_dsi_trial.hpp"
+#include "kern_dsi_readout.hpp"
+#include "kern_dsi_attributes.hpp"
+#include "kern_dsi_apple_timing.hpp"
 #include "kern_display13_firmware.hpp"
 #include "kern_display13_tc_aux.hpp"
 #include "kern_display13_tc_mode.hpp"
@@ -30,6 +46,54 @@
 #include "kern_tgl_gmbus.hpp"
 #include "kern_alderlake_n_gpu.hpp"
 #include "kern_display13_fb_memory.hpp"
+#include "kern_display13_handoff.hpp"
+#include "kern_tgl_edp_handoff.hpp"
+#include "kern_adlp_edp_readout.hpp"
+#include "kern_flip_trace.hpp"
+// -wex-flip-trace (diagnostic, off by default): pipe A flip timing and GT frequency/limit sampling.
+// flipTraceEnabled is written once in processKernel before any hook runs. The two shadows are touched only
+// from wrapDisplay13FBProcessDE, which runs under the native controller IRQ lock.
+static FlipTrace::Trace flipTrace;
+static bool flipTraceEnabled;
+static uint64_t flipTraceVblanks,flipTraceFlips;
+static inline uint64_t flipTraceNs() {uint64_t ns;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns;}
+static bool flipTraceSerialize(void *,void *,OSSerialize *serializer) {
+	FlipTrace::Counters c;flipTrace.snapshot(c);   // counters only: no pointers, no MMIO
+	auto out=OSData::withBytes(&c,sizeof(c));if(!out)return false;
+	const bool result=out->serialize(serializer);out->release();return result;
+}
+
+namespace {
+enum TGLBootPhase : unsigned { Unseen, Available, Checking, Retained, Finished };
+struct TGLBootPanel {
+    Display13Handoff::Stream firmware {};
+    unsigned phase {};
+    void *fb {}, *path {};
+    uint32_t mode {};
+    IODetailedTimingInformationV2 request {};
+};
+TGLBootPanel tglBootPanels[4];
+// A healthy firmware link alone does not justify suppressing a native
+// full modeset. Only arm the initial handoff when explicitly requested.
+template<class Read> void captureTGLBootPanels(Read read) {
+    if (!checkKernelArgument("-wex-tgl-edp-keep")) return;
+    for (unsigned pipe = 0; pipe < 4; ++pipe) {
+        auto &boot = tglBootPanels[pipe];
+        if (TGLEDPHandoff::capture(read, pipe, boot.firmware))
+            __atomic_store_n(&boot.phase, Available, __ATOMIC_RELEASE);
+    }
+}
+void invalidateTGLBootPanels() {
+    for (auto &boot : tglBootPanels)
+        __atomic_store_n(&boot.phase, Finished, __ATOMIC_RELEASE);
+}
+void endTGLBootMode(void *path) {
+    if (!path) return;
+    const auto pipe = Display13FBMemory::field<uint32_t>(path,0x3640);
+    if (pipe < 4) __atomic_store_n(&tglBootPanels[pipe].phase, Finished, __ATOMIC_RELEASE);
+}
+}
+
 #include "kern_display13_fb_gtt.hpp"
 #include "kern_display13_fb_sysmem.hpp"
 #include "kern_display13_fb_topology.hpp"
@@ -45,7 +109,7 @@
 #include "kern_tgl_combo_signal.hpp"
 #include "kern_tgl_panel_depth.hpp"
 #include "kern_xelp_panel_power.hpp"
-#include "kern_adlp_edp_readout.hpp"
+#include "kern_display13_panel.hpp"
 #include "kern_tgl_pcode_gate.hpp"
 #include "kern_tgl_pcode_edram.hpp"
 #include "kern_tgl_tc_cold.hpp"
@@ -70,7 +134,11 @@
 #include "kern_tgl_submit_history.hpp"
 #include "kern_tgl_hang_select.hpp"
 #include "kern_tgl_recovery.hpp"
+#include "kern_tgl_push_wait.hpp"
+#include <kern/sched_prim.h>
+#include "kern_tgl_reset_poll.hpp"
 #include "kern_tgl_aux_call.hpp"
+#include "kern_xelp_video_irq.hpp"
 
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_cpu.hpp>
@@ -83,6 +151,8 @@
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOEventSource.h>
+#include <kern/thread_call.h>
+#include <kern/clock.h>
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/c++/OSSerialize.h>
@@ -147,9 +217,16 @@ extern "C" __attribute__((naked,used)) void tglTahoeMatrixBridge() {
   "1: jmpq *_tglSonomaMatrixZero(%rip)\n"
   "2: jmpq *_tglSonomaMatrixOther(%rip)\n");
 }
-static bool tglSonomaSurfaceFramebufferReady=true;
+static XELPNative::SurfaceABI tglHostSurfaceABI[2] {};
+void XE::setHostSurfaceABI(unsigned framebuffer,unsigned accelerator) {
+ tglHostSurfaceABI[0]=static_cast<XELPNative::SurfaceABI>(framebuffer);
+ tglHostSurfaceABI[1]=static_cast<XELPNative::SurfaceABI>(accelerator);
+}
+static bool tglSonomaSurfaceFramebufferReady=false;
 static bool tglInstallSonomaSurfaceABI(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,bool framebuffer) {
- if((XELP::kernelOS(version)!=XELP::OS::Sonoma) && (XELP::kernelOS(version)!=XELP::OS::Sequoia) && (XELP::kernelOS(version)!=XELP::OS::Tahoe))return true;
+ const auto layout=tglHostSurfaceABI[framebuffer?0:1];
+ if(layout==XELPNative::SurfaceABI::Unknown)return false;
+ if(layout==XELPNative::SurfaceABI::Original)return true;
  struct Site {size_t offset,length;uint8_t before[6],after[6];};
  const Site fb[] {
   {0x2B5E8,6,{0x8B,0x80,0xA4,0,0,0},{0x8B,0x80,0x80,0,0,0}}, // pixelFormat
@@ -177,7 +254,7 @@ static bool tglInstallSonomaSurfaceABI(KernelPatcher &patcher,size_t index,mach_
  if(!framebuffer) {
   tglSonomaMatrixZero=address+0x8130E;tglSonomaMatrixOne=address+0x81305;tglSonomaMatrixOther=address+0x81361;
   uint8_t jump[15] {0xFF,0x25,0,0,0,0};
-  const auto target=reinterpret_cast<uintptr_t>((XELP::kernelOS(version)==XELP::OS::Tahoe) ? tglTahoeMatrixBridge : tglSonomaMatrixBridge);
+  const auto target=reinterpret_cast<uintptr_t>((layout==XELPNative::SurfaceABI::Attachment6E) ? tglTahoeMatrixBridge : tglSonomaMatrixBridge);
   memcpy(jump+6,&target,sizeof(target));jump[14]=0x90;
   patcher.routeBlock(address+0x812F6,jump,sizeof(jump));
   ready=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(reinterpret_cast<void *>(address+0x812F6),jump,sizeof(jump));
@@ -219,6 +296,9 @@ static bool xelpInstallNVRAMABI(KernelPatcher &patcher,size_t index,mach_vm_addr
 XE *XE::callbackXE;
 static IOPCIDevice *xelpSelectedGPU;
 static XELP::Profile xelpSelectedProfile;
+static Display13Clock::Variant display13ClockVariant() {
+    return Display13Clock::variantForPCI(xelpSelectedProfile.identity);
+}
 static bool xelpSelectedDevice(IOPCIDevice *pci) {
     return pci && pci==xelpSelectedGPU && xelpSelectedProfile.displayAdmitted() &&
         XELP::same(xelpSelectedProfile,XELP::deviceProfile(pci));
@@ -243,9 +323,10 @@ static XELPMemory::Layout xelpPhysicalMemory(IOPCIDevice *pci) {
         pci->configRead32(0xC4),aperture->getLength()) : XELPMemory::Layout {};
 }
 static bool xelpMemoryMatches(IOPCIDevice *pci) {return xelpMemory.reservationKnown && XELPMemory::samePhysical(xelpMemory,xelpPhysicalMemory(pci));}
-// Normal dual-output profile uses native accelerator surfaces. Fixed FBMemMgr
-// slot1/2 scatter backing is unqualified and must not reserve task aperture.
-static constexpr bool adlnFixedSysMemEnabled=false;
+// Native server-state transitions can request aperture backing even after
+// accelerator binding. Protect slot1/2 through the existing registration
+// contract before admitting their owned scatter mappings.
+static bool adlnFixedSysMemEnabled=true; // Latched from the native layout before accelerator registration.
 static bool tglPcodeGateSerialize(void *,void *,OSSerialize *);
 static bool tglPcodeEDRAMSerialize(void *,void *,OSSerialize *);
 static bool tglTCBootstrapSerialize(void *,void *,OSSerialize *);
@@ -273,6 +354,23 @@ void XE::tglRecordStartOrder(unsigned stage,void *object,unsigned ddi,
 
 
 // Exact donor parameter, initialized by its C++ constructor before start().
+struct TGLPushImportRead {
+    TGLPushWait::NoFaultCopy copy;
+    bool operator()(uintptr_t address,void *output,size_t size) const {
+        return TGLPushWait::kernelRead(copy,address,output,size);
+    }
+};
+struct TGLPushMemory {
+    uintptr_t getter;
+    template<class T> bool read(uintptr_t address,T &value) {
+        if((address>>47)!=0x1FFFF || address>UINTPTR_MAX-sizeof(T))return false;
+        value=*reinterpret_cast<const volatile T *>(address);return true;
+    }
+    uintptr_t getStamps(uintptr_t task) {
+        if(!getter||(task>>47)!=0x1FFFF)return 0;
+        return reinterpret_cast<uintptr_t (*)(void *)>(getter)(reinterpret_cast<void *>(task));
+    }
+};
 static uint64_t *tglBlitScratchSize;
 static uint64_t tglPPGTTClass;
 static uintptr_t tglExtendedBufferReturn;
@@ -287,6 +385,7 @@ static bool tglBlitDeferredSerialize(void *,void *,OSSerialize *serializer) {
 namespace {
 uint32_t tglRecoveryCalls {}, tglRecoveryReturns {};
 uint64_t tglRecoveryRecords[16][16] {};
+TGLRecovery::StampOps tglRecoveryStamp {};
 bool tglRecoverySerialize(void *,void *,OSSerialize *serializer) {
 	uint64_t data[2+16*16] {};
 	data[0]=__atomic_load_n(&tglRecoveryCalls,__ATOMIC_ACQUIRE);
@@ -306,7 +405,7 @@ void XE::wrapTGLRecovery(void *channel) {
 	const auto n=__atomic_fetch_add(&tglRecoveryCalls,1,__ATOMIC_RELAXED);
 	uint64_t before {};clock_get_uptime(&before);
 	gpuResetTrace(1,channel,n,0);
-	const auto result=TGLRecovery::resetAndResume(channel);
+	const auto result=TGLRecovery::resetAndResume(channel,tglRecoveryStamp);
 	gpuResetTrace(2,channel,n,result.resetOK|(uint64_t(result.failuresAfter)<<8));
 	gpuResetDumpAfter(channel);
 	uint64_t after {};clock_get_uptime(&after);
@@ -315,9 +414,37 @@ void XE::wrapTGLRecovery(void *channel) {
 		q[4]=reinterpret_cast<uintptr_t>(channel);q[5]=result.ring;
 		q[6]=result.context;q[7]=result.affected;q[8]=result.index;
 		q[9]=result.failuresBefore;q[10]=result.failuresAfter;q[11]=result.resetOK;
+		q[12]=static_cast<uint8_t>(result.stamp);q[13]=result.targetStamp;q[14]=result.observedStamp;
 		__atomic_store_n(&q[15],1,__ATOMIC_RELEASE);
 	}
 	__atomic_fetch_add(&tglRecoveryReturns,1,__ATOMIC_RELEASE);
+}
+
+// Native reset has already asserted its domain and saved the context here.
+// Preserve its register restore/replay path on success and its false return /
+// forcewake release path on failure. Neither branch touches completion stamps.
+extern "C" {
+uintptr_t tglResetPollSuccess,tglResetPollFailure;
+bool tglResetPoll(void *ring) {
+    struct IO {
+        volatile uint32_t *bar;
+        uint32_t read(uint32_t reg){return bar[reg/4];}
+        void write(uint32_t reg,uint32_t value){bar[reg/4]=value;}
+        uint64_t now(){uint64_t t,ns;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);return ns;}
+        void delay(){IODelay(10);}
+    } io{TGLRecovery::field<volatile uint32_t *>(ring,0x50)};
+    return TGLResetPoll::wait(io,TGLRecovery::field<uint32_t>(ring,0x70));
+}
+__attribute__((naked,used)) void tglResetPollBridge() {
+    asm volatile(
+        "movq %r12,%rdi\n"
+        "callq _tglResetPoll\n"
+        "testb %al,%al\n"
+        "jz 1f\n"
+        "movq 0x50(%r12),%rax\n"
+        "jmpq *_tglResetPollSuccess(%rip)\n"
+        "1: jmpq *_tglResetPollFailure(%rip)\n");
+}
 }
 
 extern "C" {
@@ -688,6 +815,51 @@ struct TGLVMBoundary {
 bool tglVMRead(uint64_t address,uint64_t &value) {
  return (address>>47)==0x1FFFF && tglVM.nofault &&
   tglVM.nofault(address,reinterpret_cast<uint64_t>(&value),sizeof(value))==sizeof(value);
+}
+
+static uintptr_t tglVDEncBaseEnd;
+static uintptr_t tglVDEncEnd(void *context,void *stream) {
+    auto info=static_cast<uint8_t *>(stream);
+    if (info[0x3c]) {
+        uintptr_t base;uint32_t capacity,offset,count;
+        memcpy(&base,info+8,8);memcpy(&capacity,info+0x10,4);
+        memcpy(&offset,info+0x30,4);memcpy(&count,info+0x34,4);
+        // Native accepted and relocated this stream. Keep its allocation,
+        // segment length, following segments and submission ownership intact.
+        if (base && !(base&3) && !(offset&3) && offset<=capacity &&
+            count<=(capacity-offset)/4 && base+capacity>=base)
+            TGLVDEnc::convert(reinterpret_cast<uint32_t *>(base+offset),count);
+    }
+    return FunctionCast(tglVDEncEnd,tglVDEncBaseEnd)(context,stream);
+}
+static void installTGLVDEnc(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+    // VDEnc is a VCS Media token. Keep RCS compute/statistics finalization on
+    // its original base implementation, including streams without a marker.
+    const char *symbol="__ZN24IGAccelVideoContextMedia16endCommandStreamER24IOAccelCommandStreamInfo";
+    const auto target=patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size);
+    const uint8_t mediaEnd[]={0x55,0x48,0x89,0xe5,0x48,0x8d,0x05,0xc3,0x96,0x09,0x00,0x5d,0xff,0xa0,0x48,0x0a,0x00,0x00};
+    const uint8_t head[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,0x49,0x89,0xf6,0x49,0x89,0xfd};
+    const uint8_t segment[]={0x41,0x8b,0x5e,0x30,0x89,0xd8,0x83,0xe0,0xfc,0x49,0x03,0x46,0x08};
+    const uint8_t count[]={0x41,0x8b,0x46,0x34,0x83,0xc0,0xfe,0x89,0x41,0x30};
+    // The Media tail delegates to this exact base finalizer. Its segment and
+    // descriptor contract still owns the bound span and the native trailer.
+    const uintptr_t baseEnd=address+0x775f2;
+    bool ready=target==address+0x40d62 && size>=0xdae80 &&
+        !memcmp(reinterpret_cast<void *>(target),mediaEnd,sizeof mediaEnd) &&
+        !memcmp(reinterpret_cast<void *>(address+0x775f2),head,sizeof head) &&
+        !memcmp(reinterpret_cast<void *>(address+0x7771d),segment,sizeof segment) &&
+        !memcmp(reinterpret_cast<void *>(address+0x77751),count,sizeof count) &&
+        !memcmp(reinterpret_cast<void *>(address+0xdae78),&baseEnd,sizeof baseEnd);
+    patcher.clearError();
+    if (ready) {
+        // This thin tail contains RIP-relative LEA. Lilu copies prologues
+        // without relocating it, so delegate to the guarded base directly.
+        tglVDEncBaseEnd=baseEnd;
+        KernelPatcher::RouteRequest route(symbol,tglVDEncEnd);
+        ready=patcher.routeMultiple(index,&route,1,address,size);
+    }
+    IORegistryEntry::getRegistryRoot()->setProperty("TGLVDEncReady",ready);
+    patcher.clearError();
 }
 
 // One diagnostic allocation on the real kernel task, after native start has
@@ -1913,38 +2085,76 @@ static bool tglPrepareMMIOBAR(IOMemoryDescriptor *bar) {
  tglPmapBARFirstPage=first;tglPmapBAREndPage=end;
  return true;
 }
+static size_t tglNativeInstructionSize(const uint8_t *bytes,size_t length) {
+ // HDE may read ahead by 32 bytes. Decode a padded local copy, then require
+ // the complete instruction to lie in the nofault-read native span.
+ uint8_t code[32] {};memcpy(code,bytes,length<sizeof(code)?length:sizeof(code));
+ Disassembler::hde_t ins {};
+ const auto size=Disassembler::hdeDisasm(reinterpret_cast<uintptr_t>(code),&ins);
+ return !(ins.flags&F_ERROR) && size<=length ? size : 0;
+}
+static bool tglNativeProtectCall(uintptr_t protect,uintptr_t pmap,XELPNative::ProtectABI abi) {
+ uint8_t code[512] {};
+ return tglVM.nofault && protect && pmap &&
+  tglVM.nofault(protect,reinterpret_cast<uint64_t>(code),sizeof(code))==sizeof(code) &&
+  XELPNative::protectCall(code,sizeof(code),protect,pmap,abi,tglNativeInstructionSize);
+}
+// The kernel can reorder basic blocks and symbols. Lilu locates the
+// function and searches its code; our only extra constraints are the live
+// instruction boundaries and the stack/register ABI used by each bridge.
+struct TGLNativePmapCode {
+ static constexpr size_t capacity=0x4000;
+ uint8_t *storage {};size_t length {};
+ TGLNativePmapCode(KernelPatcher &patcher,uintptr_t fn) {
+  const auto panic=patcher.solveSymbol(KernelPatcher::KernelID,"_panic");patcher.clearError();
+  if(!tglVM.nofault || !fn || !panic)return;
+  storage=Buffer::create<uint8_t>(capacity*4);if(!storage)return;
+  const auto copied=tglVM.nofault(fn,reinterpret_cast<uint64_t>(storage),capacity);
+  if(copied)length=XELPNative::reachable(storage,copied,storage+capacity,
+   reinterpret_cast<uint16_t *>(storage+capacity*2),fn,panic,tglNativeInstructionSize);
+ }
+ ~TGLNativePmapCode(){if(storage)Buffer::deleter(storage);}
+ template<size_t N> bool find(const uint8_t (&pattern)[N],size_t &offset,bool requireUnique=true) const {
+  return length && XELPNative::findInstruction(storage,length,storage+capacity,
+   pattern,N,offset,KernelPatcher::findPattern,requireUnique);
+ }
+};
 static void tglPrepareMontereyMMIOUC(KernelPatcher &patcher,IOPCIDevice *pci) {
  tglMMIOUCReady=false;
  auto bar=pci->getDeviceMemoryWithRegister(0x10);
  auto fn=patcher.solveSymbol(KernelPatcher::KernelID,"_pmap_enter_options");
  auto protect=patcher.solveSymbol(KernelPatcher::KernelID,"_IOProtectCacheMode");
  auto kernelMap=patcher.solveSymbol(KernelPatcher::KernelID,"_kernel_map");
- const uint8_t frame[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xEC,0x08,0x01,0,0};
+ const uint8_t frame[] {0x55,0x48,0x89,0xE5}; // RBP frame; total stack allocation is not bridge ABI
  const uint8_t args[] {0x44,0x89,0x4D,0x88,0x89,0x95,0x70,0xFF,0xFF,0xFF,0x89,0xD7,0x49,0x8B,0x77,0x40};
  const uint8_t nonEPT[] {0x48,0x89,0x75,0x90};
  const uint8_t protection[] {0x89,0x4D,0x8C};
  const uint8_t create[] {0x8B,0x4D,0x8C,0x89,0xCB,0x83,0xE3,1,0x48,0x09,0xD3,0xF6,0xC1,2};
  const uint8_t update[] {0x8B,0x4D,0x8C,0x41,0x89,0xCE,0x41,0x83,0xE6,1,0x49,0x09,0xC6,0xF6,0xC1,2};
- const uint8_t protectFrame[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x28};
- const uint8_t protectCall[] {0xE8,0x1A,0x99,0x02,0};
+ TGLNativePmapCode native(patcher,fn);
+ size_t frameAt=0;const bool frameReady=native.find(frame,frameAt,false);
+ size_t argsAt=0;const bool argsReady=native.find(args,argsAt,false);
+ size_t protectionAt=0;const bool protectionReady=native.find(protection,protectionAt,false);
+ size_t nonEPTAt=0;const bool nonEPTReady=native.find(nonEPT,nonEPTAt,false);
+ size_t createAt=0;const bool createReady=native.find(create,createAt);
+ size_t updateAt=0;const bool updateReady=native.find(update,updateAt);
+ const bool protectCallReady=tglNativeProtectCall(protect,fn,XELPNative::ProtectABI::Legacy);
  uint32_t lo,hi;asm volatile("rdmsr" : "=a"(lo),"=d"(hi) : "c"(0x277));
  const uint64_t pat=static_cast<uint64_t>(hi)<<32|lo;
  bool ok=tglVM.enabled && tglPrepareMMIOBAR(bar) &&
-  pat==0x1040600070406ULL && fn && protect && kernelMap &&
-  !memcmp(reinterpret_cast<void *>(fn),frame,sizeof(frame)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x51),args,sizeof(args)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x78),protection,sizeof(protection)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x116),nonEPT,sizeof(nonEPT)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x15F9),create,sizeof(create)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x12CE),update,sizeof(update)) &&
-  !memcmp(reinterpret_cast<void *>(protect),protectFrame,sizeof(protectFrame)) &&
-  !memcmp(reinterpret_cast<void *>(protect+0xC1),protectCall,sizeof(protectCall)) &&
+  pat==0x1040600070406ULL && fn && protect && kernelMap && protectCallReady &&
+  frameReady &&
+  argsReady &&
+  protectionReady &&
+  nonEPTReady &&
+  createReady &&
+  updateReady &&
   tglVMRead(kernelMap,tglKernelMap) && (tglKernelMap>>47)==0x1FFFF;
  if(ok) {
   tglProtectCacheMode=reinterpret_cast<decltype(tglProtectCacheMode)>(protect);
-  tglPmapNewResume=fn+0x1607;tglPmapUpdateResume=fn+0x12DE;
+  tglPmapNewResume=fn+createAt+sizeof(create);tglPmapUpdateResume=fn+updateAt+sizeof(update);
   const uintptr_t targets[] {reinterpret_cast<uintptr_t>(tglMontereyPmapNewBridge),reinterpret_cast<uintptr_t>(tglMontereyPmapUpdateBridge)};
-  const uintptr_t sites[] {fn+0x15F9,fn+0x12CE};
+  const uintptr_t sites[] {fn+createAt,fn+updateAt};
   const size_t lengths[] {sizeof(create),sizeof(update)};
   for(unsigned i=0;i<2 && ok;++i) {
    uint8_t jump[16] {0xFF,0x25,0,0,0,0};jump[14]=jump[15]=0x90;
@@ -1964,34 +2174,39 @@ static void tglPrepareVenturaMMIOUC(KernelPatcher &patcher,IOPCIDevice *pci) {
  auto fn=patcher.solveSymbol(KernelPatcher::KernelID,"_pmap_enter_options");
  auto protect=patcher.solveSymbol(KernelPatcher::KernelID,"_IOProtectCacheMode");
  auto kernelMap=patcher.solveSymbol(KernelPatcher::KernelID,"_kernel_map");
- const uint8_t frame[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xEC,0xC8,0x00,0x00,0x00};
+ const uint8_t frame[] {0x55,0x48,0x89,0xE5}; // RBP frame; total stack allocation is not bridge ABI
  const uint8_t flags[] {0x44,0x89,0x4D,0xBC};
  const uint8_t args[] {0x89,0x55,0x94,0x89,0xD7,0x49,0x8B,0x75,0x40};
  const uint8_t nonEPT[] {0x48,0x89,0x75,0xB0};
  const uint8_t protection[] {0x89,0x4D,0xAC};
  const uint8_t create[] {0x8B,0x75,0xAC,0x89,0xF1,0x83,0xE1,0x01,0x48,0x09,0xD1,0x40,0xF6,0xC6,0x02};
  const uint8_t update[] {0x8B,0x55,0xAC,0x89,0xD0,0x83,0xE0,0x01,0x48,0x09,0xC8,0xF6,0xC2,0x02};
- const uint8_t protectFrame[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x28};
- const uint8_t protectCall[] {0xE8,0xBA,0x51,0x02,0x00};
+ TGLNativePmapCode native(patcher,fn);
+ size_t frameAt=0;const bool frameReady=native.find(frame,frameAt,false);
+ size_t flagsAt=0;const bool flagsReady=native.find(flags,flagsAt,false);
+ size_t argsAt=0;const bool argsReady=native.find(args,argsAt,false);
+ size_t protectionAt=0;const bool protectionReady=native.find(protection,protectionAt,false);
+ size_t nonEPTAt=0;const bool nonEPTReady=native.find(nonEPT,nonEPTAt,false);
+ size_t createAt=0;const bool createReady=native.find(create,createAt);
+ size_t updateAt=0;const bool updateReady=native.find(update,updateAt);
+ const bool protectCallReady=tglNativeProtectCall(protect,fn,XELPNative::ProtectABI::Legacy);
  uint32_t lo,hi;asm volatile("rdmsr" : "=a"(lo),"=d"(hi) : "c"(0x277));
  const uint64_t pat=static_cast<uint64_t>(hi)<<32|lo;
  bool ok=tglVM.enabled && tglPrepareMMIOBAR(bar) &&
-  pat==0x1040600070406ULL && fn && protect && kernelMap &&
-  !memcmp(reinterpret_cast<void *>(fn),frame,sizeof(frame)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x14),flags,sizeof(flags)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x47),args,sizeof(args)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x64),protection,sizeof(protection)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0xC1),nonEPT,sizeof(nonEPT)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x13F4),create,sizeof(create)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x1097),update,sizeof(update)) &&
-  !memcmp(reinterpret_cast<void *>(protect),protectFrame,sizeof(protectFrame)) &&
-  !memcmp(reinterpret_cast<void *>(protect+0xC1),protectCall,sizeof(protectCall)) &&
+  pat==0x1040600070406ULL && fn && protect && kernelMap && protectCallReady &&
+  frameReady &&
+  flagsReady &&
+  argsReady &&
+  protectionReady &&
+  nonEPTReady &&
+  createReady &&
+  updateReady &&
   tglVMRead(kernelMap,tglKernelMap) && (tglKernelMap>>47)==0x1FFFF;
  if(ok) {
   tglProtectCacheMode=reinterpret_cast<decltype(tglProtectCacheMode)>(protect);
-  tglPmapNewResume=fn+0x1403;tglPmapUpdateResume=fn+0x10A5;
+  tglPmapNewResume=fn+createAt+sizeof(create);tglPmapUpdateResume=fn+updateAt+sizeof(update);
   const uintptr_t targets[] {reinterpret_cast<uintptr_t>(tglVenturaPmapNewBridge),reinterpret_cast<uintptr_t>(tglVenturaPmapUpdateBridge)};
-  const uintptr_t sites[] {fn+0x13F4,fn+0x1097};
+  const uintptr_t sites[] {fn+createAt,fn+updateAt};
   const size_t lengths[] {sizeof(create),sizeof(update)};
   for(unsigned i=0;i<2 && ok;++i) {
    uint8_t jump[16] {0xFF,0x25,0,0,0,0};jump[14]=jump[15]=0x90;
@@ -2011,43 +2226,45 @@ static void tglPrepareTahoeMMIOUC(KernelPatcher &patcher,IOPCIDevice *pci) {
  auto fn=patcher.solveSymbol(KernelPatcher::KernelID,"_pmap_enter_options");
  auto protect=patcher.solveSymbol(KernelPatcher::KernelID,"_IOProtectCacheMode");
  auto kernelMap=patcher.solveSymbol(KernelPatcher::KernelID,"_kernel_map");
- const uint8_t frame[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xEC,0xC8,0x00,0x00,0x00};
+ const uint8_t frame[] {0x55,0x48,0x89,0xE5}; // RBP frame; total stack allocation is not bridge ABI
  const uint8_t flags[] {0x44,0x89,0x6D,0xB0};
  const uint8_t args[] {0x89,0x55,0x9C,0x89,0xD7,0x49,0x8B,0x76,0x40};
  const uint8_t nonEPT[] {0x48,0x89,0x75,0xC0};
  const uint8_t protection[] {0x89,0x4D,0xB4};
  const uint8_t create[] {0x8B,0x75,0xB4,0x89,0xF1,0x83,0xE1,0x01,0x48,0x09,0xD1,0x40,0xF6,0xC6,0x02};
  const uint8_t update[] {0x8B,0x55,0xB4,0x89,0xD0,0x83,0xE0,0x01,0x48,0x09,0xC8,0xF6,0xC2,0x02};
- const uint8_t protectFrame[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x28};
- const uint8_t protectCall[] {0xE8,0x2F,0xF3,0x02,0x00};
+ TGLNativePmapCode native(patcher,fn);
+ size_t frameAt=0;const bool frameReady=native.find(frame,frameAt,false);
+ size_t flagsAt=0;const bool flagsReady=native.find(flags,flagsAt,false);
+ size_t argsAt=0;const bool argsReady=native.find(args,argsAt,false);
+ size_t protectionAt=0;const bool protectionReady=native.find(protection,protectionAt,false);
+ size_t nonEPTAt=0;const bool nonEPTReady=native.find(nonEPT,nonEPTAt,false);
+ size_t createAt=0;const bool createReady=native.find(create,createAt);
+ size_t updateAt=0;const bool updateReady=native.find(update,updateAt);
+ const bool protectCallReady=tglNativeProtectCall(protect,fn,XELPNative::ProtectABI::Tahoe);
  uint32_t lo,hi;asm volatile("rdmsr" : "=a"(lo),"=d"(hi) : "c"(0x277));
  const uint64_t pat=static_cast<uint64_t>(hi)<<32|lo;
  bool ok=tglVM.enabled && tglPrepareMMIOBAR(bar) &&
   pat==0x1040600070406ULL && fn && protect && kernelMap &&
-  !memcmp(reinterpret_cast<void *>(fn),frame,sizeof(frame)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x15A),flags,sizeof(flags)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x44),args,sizeof(args)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x61),protection,sizeof(protection)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0xAA),nonEPT,sizeof(nonEPT)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x10C1),create,sizeof(create)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x1197),update,sizeof(update)) &&
-  !memcmp(reinterpret_cast<void *>(protect),protectFrame,sizeof(protectFrame)) &&
-  !memcmp(reinterpret_cast<void *>(protect+0xCC),protectCall,sizeof(protectCall)) &&
+  frameReady &&
+  flagsReady &&
+  argsReady &&
+  protectionReady &&
+  nonEPTReady &&
+  createReady &&
+  updateReady &&
+  protectCallReady &&
   tglVMRead(kernelMap,tglKernelMap) && (tglKernelMap>>47)==0x1FFFF;
  uint64_t guard[20] {1,tglVM.enabled,tglVM.pciBAR,bar ? bar->getLength() : 0,pat,bool(fn),bool(protect),bool(kernelMap)};
- if(fn && protect) {
-  const uintptr_t sites[] {fn,fn+0x15A,fn+0x44,fn+0x61,fn+0xAA,fn+0x10C1,fn+0x1197,protect,protect+0xCC};
-  const uint8_t *bytes[] {frame,flags,args,protection,nonEPT,create,update,protectFrame,protectCall};
-  const size_t lengths[] {sizeof(frame),sizeof(flags),sizeof(args),sizeof(protection),sizeof(nonEPT),sizeof(create),sizeof(update),sizeof(protectFrame),sizeof(protectCall)};
-  for(unsigned i=0;i<9;++i)guard[8+i]=!memcmp(reinterpret_cast<void *>(sites[i]),bytes[i],lengths[i]);
- }
+ const bool checks[] {frameReady,flagsReady,argsReady,protectionReady,nonEPTReady,createReady,updateReady,protectCallReady};
+ for(unsigned i=0;i<arrsize(checks);++i)guard[8+i]=checks[i];
  guard[17]=kernelMap && tglVMRead(kernelMap,tglKernelMap);guard[18]=tglKernelMap;guard[19]=ok;
  IORegistryEntry::getRegistryRoot()->setProperty("TGLTahoeMMIOGuard",guard,sizeof(guard));
  if(ok) {
   tglProtectCacheMode=reinterpret_cast<decltype(tglProtectCacheMode)>(protect);
-  tglPmapNewResume=fn+0x10D0;tglPmapUpdateResume=fn+0x11A5;
+  tglPmapNewResume=fn+createAt+sizeof(create);tglPmapUpdateResume=fn+updateAt+sizeof(update);
   const uintptr_t targets[] {reinterpret_cast<uintptr_t>(tglTahoePmapNewBridge),reinterpret_cast<uintptr_t>(tglTahoePmapUpdateBridge)};
-  const uintptr_t sites[] {fn+0x10C1,fn+0x1197};
+  const uintptr_t sites[] {fn+createAt,fn+updateAt};
   const size_t lengths[] {sizeof(create),sizeof(update)};
   for(unsigned i=0;i<2 && ok;++i) {
    uint8_t jump[16] {0xFF,0x25,0,0,0,0};jump[14]=jump[15]=0x90;
@@ -2067,43 +2284,45 @@ static void tglPrepareSequoiaMMIOUC(KernelPatcher &patcher,IOPCIDevice *pci) {
  auto fn=patcher.solveSymbol(KernelPatcher::KernelID,"_pmap_enter_options");
  auto protect=patcher.solveSymbol(KernelPatcher::KernelID,"_IOProtectCacheMode");
  auto kernelMap=patcher.solveSymbol(KernelPatcher::KernelID,"_kernel_map");
- const uint8_t frame[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xEC,0xC8,0x00,0x00,0x00};
+ const uint8_t frame[] {0x55,0x48,0x89,0xE5}; // RBP frame; total stack allocation is not bridge ABI
  const uint8_t flags[] {0x44,0x89,0x65,0xB0};
  const uint8_t args[] {0x89,0x55,0x94,0x89,0xD7,0x49,0x8B,0x76,0x40};
  const uint8_t nonEPT[] {0x48,0x89,0x75,0xB8};
  const uint8_t protection[] {0x89,0x4D,0xB4};
  const uint8_t create[] {0x8B,0x75,0xB4,0x89,0xF1,0x83,0xE1,0x01,0x48,0x09,0xD1,0x40,0xF6,0xC6,0x02};
  const uint8_t update[] {0x8B,0x55,0xB4,0x89,0xD0,0x83,0xE0,0x01,0x48,0x09,0xC8,0xF6,0xC2,0x02};
- const uint8_t protectFrame[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x28};
- const uint8_t protectCall[] {0xE8,0x71,0xCB,0x02,0x00};
+ TGLNativePmapCode native(patcher,fn);
+ size_t frameAt=0;const bool frameReady=native.find(frame,frameAt,false);
+ size_t flagsAt=0;const bool flagsReady=native.find(flags,flagsAt,false);
+ size_t argsAt=0;const bool argsReady=native.find(args,argsAt,false);
+ size_t protectionAt=0;const bool protectionReady=native.find(protection,protectionAt,false);
+ size_t nonEPTAt=0;const bool nonEPTReady=native.find(nonEPT,nonEPTAt,false);
+ size_t createAt=0;const bool createReady=native.find(create,createAt);
+ size_t updateAt=0;const bool updateReady=native.find(update,updateAt);
+ const bool protectCallReady=tglNativeProtectCall(protect,fn,XELPNative::ProtectABI::Extended);
  uint32_t lo,hi;asm volatile("rdmsr" : "=a"(lo),"=d"(hi) : "c"(0x277));
  const uint64_t pat=static_cast<uint64_t>(hi)<<32|lo;
  bool ok=tglVM.enabled && tglPrepareMMIOBAR(bar) &&
   pat==0x1040600070406ULL && fn && protect && kernelMap &&
-  !memcmp(reinterpret_cast<void *>(fn),frame,sizeof(frame)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x159),flags,sizeof(flags)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x35),args,sizeof(args)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x52),protection,sizeof(protection)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0xB8),nonEPT,sizeof(nonEPT)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x1390),create,sizeof(create)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x1030),update,sizeof(update)) &&
-  !memcmp(reinterpret_cast<void *>(protect),protectFrame,sizeof(protectFrame)) &&
-  !memcmp(reinterpret_cast<void *>(protect+0xCA),protectCall,sizeof(protectCall)) &&
+  frameReady &&
+  flagsReady &&
+  argsReady &&
+  protectionReady &&
+  nonEPTReady &&
+  createReady &&
+  updateReady &&
+  protectCallReady &&
   tglVMRead(kernelMap,tglKernelMap) && (tglKernelMap>>47)==0x1FFFF;
  uint64_t guard[20] {1,tglVM.enabled,tglVM.pciBAR,bar ? bar->getLength() : 0,pat,bool(fn),bool(protect),bool(kernelMap)};
- if(fn && protect) {
-  const uintptr_t sites[] {fn,fn+0x159,fn+0x35,fn+0x52,fn+0xB8,fn+0x1390,fn+0x1030,protect,protect+0xCA};
-  const uint8_t *bytes[] {frame,flags,args,protection,nonEPT,create,update,protectFrame,protectCall};
-  const size_t lengths[] {sizeof(frame),sizeof(flags),sizeof(args),sizeof(protection),sizeof(nonEPT),sizeof(create),sizeof(update),sizeof(protectFrame),sizeof(protectCall)};
-  for(unsigned i=0;i<9;++i)guard[8+i]=!memcmp(reinterpret_cast<void *>(sites[i]),bytes[i],lengths[i]);
- }
+ const bool checks[] {frameReady,flagsReady,argsReady,protectionReady,nonEPTReady,createReady,updateReady,protectCallReady};
+ for(unsigned i=0;i<arrsize(checks);++i)guard[8+i]=checks[i];
  guard[17]=kernelMap && tglVMRead(kernelMap,tglKernelMap);guard[18]=tglKernelMap;guard[19]=ok;
  IORegistryEntry::getRegistryRoot()->setProperty("TGLSequoiaMMIOGuard",guard,sizeof(guard));
  if(ok) {
   tglProtectCacheMode=reinterpret_cast<decltype(tglProtectCacheMode)>(protect);
-  tglPmapNewResume=fn+0x139F;tglPmapUpdateResume=fn+0x103E;
+  tglPmapNewResume=fn+createAt+sizeof(create);tglPmapUpdateResume=fn+updateAt+sizeof(update);
   const uintptr_t targets[] {reinterpret_cast<uintptr_t>(tglSequoiaPmapNewBridge),reinterpret_cast<uintptr_t>(tglSequoiaPmapUpdateBridge)};
-  const uintptr_t sites[] {fn+0x1390,fn+0x1030};
+  const uintptr_t sites[] {fn+createAt,fn+updateAt};
   const size_t lengths[] {sizeof(create),sizeof(update)};
   for(unsigned i=0;i<2 && ok;++i) {
    uint8_t jump[16] {0xFF,0x25,0,0,0,0};jump[14]=jump[15]=0x90;
@@ -2123,43 +2342,44 @@ static void tglPrepareSonomaMMIOUC(KernelPatcher &patcher,IOPCIDevice *pci) {
  auto fn=patcher.solveSymbol(KernelPatcher::KernelID,"_pmap_enter_options");
  auto protect=patcher.solveSymbol(KernelPatcher::KernelID,"_IOProtectCacheMode");
  auto kernelMap=patcher.solveSymbol(KernelPatcher::KernelID,"_kernel_map");
- const uint8_t frame[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xEC,0xC8,0x00,0x00,0x00};
+ const uint8_t frame[] {0x55,0x48,0x89,0xE5}; // RBP frame; total stack allocation is not bridge ABI
  const uint8_t flags[] {0x44,0x89,0x4D,0xB4};
  const uint8_t args[] {0x89,0x55,0x9C,0x89,0xD6,0x4C,0x8B,0x6F,0x40};
  const uint8_t nonEPT[] {0x4C,0x89,0x6D,0xB8};
  const uint8_t protection[] {0x89,0x4D,0xB0};
  const uint8_t create[] {0x8B,0x75,0xB0,0x89,0xF1,0x83,0xE1,0x01,0x48,0x09,0xD1,0x40,0xF6,0xC6,0x02};
  const uint8_t update[] {0x8B,0x55,0xB0,0x89,0xD0,0x83,0xE0,0x01,0x48,0x09,0xC8,0xF6,0xC2,0x02};
- const uint8_t protectFrame[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x28};
- const uint8_t protectCall[] {0xE8,0xDC,0x8F,0x02,0x00};
+ TGLNativePmapCode native(patcher,fn);
+ size_t frameAt=0;const bool frameReady=native.find(frame,frameAt,false);
+ size_t flagsAt=0;const bool flagsReady=native.find(flags,flagsAt,false);
+ size_t argsAt=0;const bool argsReady=native.find(args,argsAt,false);
+ size_t protectionAt=0;const bool protectionReady=native.find(protection,protectionAt,false);
+ size_t nonEPTAt=0;const bool nonEPTReady=native.find(nonEPT,nonEPTAt,false);
+ size_t createAt=0;const bool createReady=native.find(create,createAt);
+ size_t updateAt=0;const bool updateReady=native.find(update,updateAt);
+ const bool protectCallReady=tglNativeProtectCall(protect,fn,XELPNative::ProtectABI::Extended);
  uint32_t lo,hi;asm volatile("rdmsr" : "=a"(lo),"=d"(hi) : "c"(0x277));
  const uint64_t pat=static_cast<uint64_t>(hi)<<32|lo;
  bool ok=tglVM.enabled && tglPrepareMMIOBAR(bar) &&
-  pat==0x1040600070406ULL && fn && protect && kernelMap &&
-  !memcmp(reinterpret_cast<void *>(fn),frame,sizeof(frame)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x14),flags,sizeof(flags)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x48),args,sizeof(args)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x65),protection,sizeof(protection)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x103),nonEPT,sizeof(nonEPT)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x12F2),create,sizeof(create)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0xFE1),update,sizeof(update)) &&
-  !memcmp(reinterpret_cast<void *>(protect),protectFrame,sizeof(protectFrame)) &&
-  !memcmp(reinterpret_cast<void *>(protect+0xBF),protectCall,sizeof(protectCall)) &&
+  pat==0x1040600070406ULL && fn && protect && kernelMap && protectCallReady &&
+  frameReady &&
+  flagsReady &&
+  argsReady &&
+  protectionReady &&
+  nonEPTReady &&
+  createReady &&
+  updateReady &&
   tglVMRead(kernelMap,tglKernelMap) && (tglKernelMap>>47)==0x1FFFF;
  uint64_t guard[20] {1,tglVM.enabled,tglVM.pciBAR,bar ? bar->getLength() : 0,pat,bool(fn),bool(protect),bool(kernelMap)};
- if(fn && protect) {
-  const uintptr_t sites[] {fn,fn+0x14,fn+0x48,fn+0x65,fn+0x103,fn+0x12F2,fn+0xFE1,protect,protect+0xBF};
-  const uint8_t *bytes[] {frame,flags,args,protection,nonEPT,create,update,protectFrame,protectCall};
-  const size_t lengths[] {sizeof(frame),sizeof(flags),sizeof(args),sizeof(protection),sizeof(nonEPT),sizeof(create),sizeof(update),sizeof(protectFrame),sizeof(protectCall)};
-  for(unsigned i=0;i<9;++i)guard[8+i]=!memcmp(reinterpret_cast<void *>(sites[i]),bytes[i],lengths[i]);
- }
+ const bool checks[] {frameReady,flagsReady,argsReady,protectionReady,nonEPTReady,createReady,updateReady,protectCallReady};
+ for(unsigned i=0;i<arrsize(checks);++i)guard[8+i]=checks[i];
  guard[17]=kernelMap && tglVMRead(kernelMap,tglKernelMap);guard[18]=tglKernelMap;guard[19]=ok;
  IORegistryEntry::getRegistryRoot()->setProperty("TGLSonomaMMIOGuard",guard,sizeof(guard));
  if(ok) {
   tglProtectCacheMode=reinterpret_cast<decltype(tglProtectCacheMode)>(protect);
-  tglPmapNewResume=fn+0x1301;tglPmapUpdateResume=fn+0xFEF;
+  tglPmapNewResume=fn+createAt+sizeof(create);tglPmapUpdateResume=fn+updateAt+sizeof(update);
   const uintptr_t targets[] {reinterpret_cast<uintptr_t>(tglSonomaPmapNewBridge),reinterpret_cast<uintptr_t>(tglSonomaPmapUpdateBridge)};
-  const uintptr_t sites[] {fn+0x12F2,fn+0xFE1};
+  const uintptr_t sites[] {fn+createAt,fn+updateAt};
   const size_t lengths[] {sizeof(create),sizeof(update)};
   for(unsigned i=0;i<2 && ok;++i) {
    uint8_t jump[16] {0xFF,0x25,0,0,0,0};jump[14]=jump[15]=0x90;
@@ -2196,28 +2416,36 @@ static void tglPrepareMMIOUC(KernelPatcher &patcher,IOPCIDevice *pci) {
  auto fn=patcher.solveSymbol(KernelPatcher::KernelID,"_pmap_enter_options");
  auto protect=patcher.solveSymbol(KernelPatcher::KernelID,"_IOProtectCacheMode");
  auto kernelMap=patcher.solveSymbol(KernelPatcher::KernelID,"_kernel_map");
- const uint8_t protectFrame[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x28};
- const uint8_t protectCall[] {0xE8,0xC9,0x66,0x02,0x00};
  const uint8_t frame[] {0x89,0x55,0x98,0x89,0xD0,0x48,0x89,0x85,0xF0,0xFE,0xFF,0xFF,0x48,0xC1,0xE0,0x0C};
+ const uint8_t flags[] {0x44,0x89,0x4D,0xB4};
+ const uint8_t protection[] {0x89,0x4D,0x9C};
+ const uint8_t rootSource[] {0x48,0x8B,0x4F,0x40};
  const uint8_t nonEPT[] {0x48,0x89,0x4D,0xA8,0x4C,0x89,0x7D,0xC0};
  const uint8_t create[] {0x8B,0x75,0x9C,0x89,0xF1,0x83,0xE1,1,0x48,0x09,0xD1,0x40,0xF6,0xC6,2};
  const uint8_t update[] {0x8B,0x75,0x9C,0x89,0xF0,0x83,0xE0,1,0x48,0x09,0xD0,0x40,0xF6,0xC6,2};
+ TGLNativePmapCode native(patcher,fn);
+ size_t frameAt=0;const bool frameReady=native.find(frame,frameAt);
+ size_t flagsAt=0;const bool flagsReady=native.find(flags,flagsAt,false);
+ size_t protectionAt=0;const bool protectionReady=native.find(protection,protectionAt,false);
+ size_t rootSourceAt=0;const bool rootSourceReady=native.find(rootSource,rootSourceAt,false);
+ size_t nonEPTAt=0;const bool nonEPTReady=native.find(nonEPT,nonEPTAt,false);
+ size_t createAt=0;const bool createReady=native.find(create,createAt);
+ size_t updateAt=0;const bool updateReady=native.find(update,updateAt);
+ const bool protectCallReady=tglNativeProtectCall(protect,fn,XELPNative::ProtectABI::Legacy);
  uint32_t lo,hi;asm volatile("rdmsr" : "=a"(lo),"=d"(hi) : "c"(0x277));
  const uint64_t pat=static_cast<uint64_t>(hi)<<32|lo;
  bool ok=native20G && tglPrepareMMIOBAR(bar) &&
-  pat==0x1040600070406ULL && fn && protect && kernelMap &&
-  !memcmp(reinterpret_cast<void *>(protect),protectFrame,sizeof(protectFrame)) &&
-  !memcmp(reinterpret_cast<void *>(protect+0xD2),protectCall,sizeof(protectCall)) &&
+  pat==0x1040600070406ULL && fn && protect && kernelMap && protectCallReady &&
   tglVMRead(kernelMap,tglKernelMap) && (tglKernelMap>>47)==0x1FFFF &&
-  !memcmp(reinterpret_cast<void *>(fn+0x48),frame,sizeof(frame)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x157),nonEPT,sizeof(nonEPT)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x15FA),create,sizeof(create)) &&
-  !memcmp(reinterpret_cast<void *>(fn+0x1850),update,sizeof(update));
+  frameReady && flagsReady && protectionReady && rootSourceReady &&
+  nonEPTReady &&
+  createReady &&
+  updateReady;
  if (ok) {
   tglProtectCacheMode=reinterpret_cast<decltype(tglProtectCacheMode)>(protect);
-  tglPmapEntryResume=fn+0x58; tglPmapNewResume=fn+0x1609; tglPmapUpdateResume=fn+0x185F;
+  tglPmapEntryResume=fn+frameAt+sizeof(frame); tglPmapNewResume=fn+createAt+sizeof(create); tglPmapUpdateResume=fn+updateAt+sizeof(update);
   const uintptr_t targets[] {reinterpret_cast<uintptr_t>(tglPmapEntryBridge),reinterpret_cast<uintptr_t>(tglPmapNewBridge),reinterpret_cast<uintptr_t>(tglPmapUpdateBridge)};
-  const uintptr_t sites[] {fn+0x48,fn+0x15FA,fn+0x1850};
+  const uintptr_t sites[] {fn+frameAt,fn+createAt,fn+updateAt};
   for (unsigned i=0;i<3 && ok;i++) {
    uint8_t jump[16] {0xFF,0x25,0,0,0,0}; jump[14]=jump[15]=0x90;
    const size_t length=i ? 15 : 16;
@@ -2234,7 +2462,7 @@ static void tglPrepareMMIOUC(KernelPatcher &patcher,IOPCIDevice *pci) {
 }
 void tglVMPrepare(KernelPatcher &patcher,IOPCIDevice *pci) {
  // The only private pmap field used is root-table VA at+50. Verify the
- // matching native accessor at each exact admitted kernel, without calling
+ // native accessor contract, without calling
  // pmap_verify_noncacheable (it deliberately panics on a cacheable mapping).
  auto verify=patcher.solveSymbol(KernelPatcher::KernelID,"_pmap_verify_noncacheable");
  auto kp=patcher.solveSymbol(KernelPatcher::KernelID,"_kernel_pmap");
@@ -2243,19 +2471,14 @@ void tglVMPrepare(KernelPatcher &patcher,IOPCIDevice *pci) {
  auto nf=patcher.solveSymbol(KernelPatcher::KernelID,"_ml_nofault_copy");
  patcher.clearError();
  if (!verify || !kp || !pb || !pe || !nf) return;
- const uint8_t callPrefix[] {0x48,0x89,0xDE,0xE8};
- if (memcmp(reinterpret_cast<void *>(verify+0x10),callPrefix,sizeof(callPrefix))) return;
- int32_t displacement;memcpy(&displacement,reinterpret_cast<void *>(verify+0x14),4);
- const auto target=verify+0x18+displacement;
- const bool dp1=(XELP::kernelOS(version)==XELP::OS::Donor);
- const bool monterey=(XELP::kernelOS(version)==XELP::OS::Monterey);
- const bool ventura=(XELP::kernelOS(version)==XELP::OS::Ventura);
- const bool sonoma=(XELP::kernelOS(version)==XELP::OS::Sonoma);
- const bool sequoia=(XELP::kernelOS(version)==XELP::OS::Sequoia);
- const bool tahoe=(XELP::kernelOS(version)==XELP::OS::Tahoe);
- if (target!=verify-(dp1 ? 0x3930 : monterey ? 0x4190 : ventura ? 0x3D70 : sonoma ? 0x3EF0 : sequoia ? 0x3FE0 : tahoe ? 0x3D40 : 0x3AB0)) return;
- const uint8_t rootLoad[] {0x48,0x8B,0x47,0x50};
- if (memcmp(reinterpret_cast<void *>(target+0x20),rootLoad,sizeof(rootLoad))) return;
+ const auto store=patcher.solveSymbol(KernelPatcher::KernelID,"_kernel_pmap_store");
+ patcher.clearError();
+ uint8_t caller[96] {},accessor[64] {};
+ const auto copy=reinterpret_cast<decltype(tglVM.nofault)>(nf);
+ if(!store || copy(verify,reinterpret_cast<uint64_t>(caller),sizeof(caller))!=sizeof(caller))return;
+ const auto target=XELPNative::rootCall(caller,sizeof(caller),verify,store,kp);
+ if((target>>47)!=0x1FFFF || copy(target,reinterpret_cast<uint64_t>(accessor),sizeof(accessor))!=sizeof(accessor) ||
+    !XELPNative::rootAccessor(accessor,sizeof(accessor)))return;
  tglVM.nofault=reinterpret_cast<decltype(tglVM.nofault)>(nf);
  if (!tglVMRead(kp,tglVM.kernelPmap) || !tglVMRead(pb,tglVM.directBase) ||
      !tglVMRead(pe,tglVM.directEnd)) return;
@@ -2978,7 +3201,7 @@ void tglHostPublish() {
 // No added forcewake, sleeps, allocation, or registry work in the write bridge.
 void tglGuCDMABoundary(uint32_t stage, volatile uint8_t *base) {
 	auto &o=tglGuCObservation;
-	if (stage>1 || o.calls!=1 || o.thread!=reinterpret_cast<uintptr_t>(current_thread()) ||
+	if (stage>1 || o.calls!=1 || __atomic_load_n(&o.thread,__ATOMIC_ACQUIRE)!=reinterpret_cast<uintptr_t>(current_thread()) ||
 		!o.accelerator || !base || o.barSize<0x1000000 || o.boundary[stage][0]) return;
 	auto a=static_cast<uint8_t *>(o.accelerator);
 	if (base!=*reinterpret_cast<volatile uint8_t **>(a+0x1240)) return;
@@ -2997,7 +3220,7 @@ void tglGuCDMABoundary(uint32_t stage, volatile uint8_t *base) {
 // r15,r14,r13,r12,r11,r10,r9,r8,rdi,rsi,rdx,rcx,rax,RFLAGS (14 QWords).
 void tglGuCDMAPreStart(volatile uint8_t *base, const uint64_t *saved) {
 	auto &o=tglGuCObservation;
-	if (o.calls!=1 || o.thread!=reinterpret_cast<uintptr_t>(current_thread()) ||
+	if (o.calls!=1 || __atomic_load_n(&o.thread,__ATOMIC_ACQUIRE)!=reinterpret_cast<uintptr_t>(current_thread()) ||
 		!o.accelerator || !base || !saved || o.barSize<0x1000000 || o.preStart[0]) return;
 	if (base!=*reinterpret_cast<volatile uint8_t **>(static_cast<uint8_t *>(o.accelerator)+0x1240)) return;
 	auto r=o.preStart; uint64_t ticks;
@@ -3802,6 +4025,7 @@ void XE::init() {
 
 void XE::selectProfile(const XELP::Profile &profile) {
     xeProfile=profile;
+    tglGT2Detected=profile.admitted() && !profile.overridden() && XELP::tigerLakeGT2Device(profile.identity);
     display12SmallGTDetected=profile.admitted() && XELP::display12SmallGT(profile.gt);
     adlsDisplaySelected=profile.admitted() && XELP::displayAdapter(profile.family)==XELP::DisplayAdapter::ADLS;
     adlnNativeRCSProfileRequested=false;
@@ -3855,18 +4079,40 @@ Display13OutputWiring XE::display13BoardWiring(IOService *provider) {
     if(!xeProfile.displayAdmitted() || xeProfile.display!=XELP::Display::XeLPD)return {};
     // Display13 physical capacity is shared by ADL-N and mobile ADL/RPL.
     // VBT chooses board routing; a family name must not exclude TC PHYs.
+    Display13OutputWiring board;
     if(!property) {
-        auto w=XELP::VBT::display13Fixed(firmwarePorts,Display13OutputWiring::Physical);
+        board=XELP::VBT::display13Fixed(firmwarePorts,Display13OutputWiring::Physical,xeProfile.family);
         // -wex-adlp-edp: add the VBT internal panel on Combo A as fixed DP.
-        if(display13PanelDP && w.valid)w.dp|=XELP::VBT::display13PanelDP(firmwarePorts)&~w.hdmi;
-        return w;
+        if(display13PanelDP && board.valid) {
+            const auto panelDP=XELP::VBT::display13PanelDP(firmwarePorts)&~board.hdmi;
+            if(panelDP) {board.panel&=~panelDP;board.dp|=panelDP;}
+        }
+    } else {
+        // Preserve the older ADL-N Combo property contract. It cannot select TC.
+        if(adlpDisplaySelected)return {};
+        auto wiring=OSDynamicCast(OSData,property);
+        board=XELP::VBT::selectHDMI(true,wiring?wiring->getBytesNoCopy():nullptr,
+            wiring?wiring->getLength():0,firmwarePorts,3);
     }
-    // Preserve the older ADL-N Combo property contract. It cannot select TC.
-    if(adlpDisplaySelected)return {};
-    auto wiring=OSDynamicCast(OSData,property);
-    return XELP::VBT::selectHDMI(true,wiring?wiring->getBytesNoCopy():nullptr,
-        wiring?wiring->getLength():0,firmwarePorts,3);
+    if(checkKernelArgument("-wex-dsi-adopt")) {
+        // The old HDMI experiment tears down the firmware DSI link. Never
+        // combine that handoff with adoption, or replace an existing A route.
+        if(checkKernelArgument("-wex-dsi-hdmi-test") || !board.valid || board.panel ||
+           (board.selected()&1) || !prepareDSIFirmware(provider))return {};
+        board.dsi=1;
+        dsiPanelOnly=checkKernelArgument("-wex-dsi-panel-only");
+        dsiCommandTest=checkKernelArgument("-wex-dsi-command-test");
+        dsiHostTest=checkKernelArgument("-wex-dsi-host-test");
+        dsiStopTest=checkKernelArgument("-wex-dsi-stop-test");
+        dsiPowerTest=checkKernelArgument("-wex-dsi-power-test");
+        dsiPanelTest=checkKernelArgument("-wex-dsi-panel-test") || dsiHostTest;
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIPanelOnly",dsiPanelOnly);
+        if(!board.described())return {};
+    }
+    return board;
 }
+
+
 
 void XE::adlnBootstrap(IOPCIDevice *pci) {
 	pci->setProperty("N97BringupVersion", 1ULL, 32);
@@ -3886,9 +4132,10 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 	// Bootstrap runs before framebuffer start loads its board policy. Native
 	// GOP qualification must already use that physical port, not assume B.
     const auto board=display13BoardWiring(pci);adlnOutputWiring=board;
-    if(displayRequested && !Display13FBTopology::supportedWiring(board,xeProfile.display==XELP::Display::XeLPD,display13ComboDP())) {
+    if(displayRequested && !Display13FBTopology::supportedWiring(board,xeProfile.display==XELP::Display::XeLPD,checkKernelArgument("-wex-dsi-adopt"),display13ComboDP())) {
         pci->setProperty("N97NativeRoutingUnavailable",true);return;
     }
+    if(board.dsi && !prepareDSIFirmware(pci))return;
 	auto bootDDI=displayRequested ? UINT32_MAX : 1U;
 	uint64_t connector[] {1,displayRequested,pci->getProperty("xelp-hdmi-wiring")!=nullptr,board.valid,board.hdmi,bootDDI};
 	pci->setProperty("N97NativeBootConnector",connector,sizeof(connector));
@@ -3902,6 +4149,19 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 	auto map = pci->mapDeviceMemoryWithRegister(0x10,
 		(linearTest || gtTest ? 0 : kIOMapReadOnly) | kIOMapInhibitCache);
 	if (!map) return;
+    // All snapshots below are consumed synchronously; setProperty copies the
+    // bytes. Reuse one allocation rather than reserve every branch's snapshot
+    // (including return temporaries) in the DEBUG bootstrap stack frame.
+    struct BootstrapScratch {
+        AlderLakeN::DisplayReadout display;
+        Display13Boot::NormalizeScratch normalize;
+    };
+    auto snapshot=static_cast<BootstrapScratch *>(IOMalloc(sizeof(BootstrapScratch)));
+    if(!snapshot) {
+        pci->setProperty("WEXDisplay13BootstrapAllocationFailed",true);
+        map->release();return;
+    }
+    auto &result=snapshot->display;
 	struct ReadIO {
 		volatile uint8_t *base;
 		uint64_t length;
@@ -3930,8 +4190,47 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
     const bool reservationReady=XELPMemory::reservation(xelpMemory,reserved);
     uint64_t reservation[] {1,reservationReady,reserved,xelpMemory.usable()};
     pci->setProperty("N97StolenReservation",reservation,sizeof(reservation));
-	auto result = AlderLakeN::readDisplay(io, barReady);
+	AlderLakeN::readDisplay(io,barReady,result);
 	pci->setProperty("N97Display13Boot", &result, sizeof(result));
+    // Observe the separate DSI transcoder without treating it as a normal
+    // DDI GOP. Cached words only; no command FIFO or clear-on-read registers.
+    if(barReady && !result.activePipes && (result.poweredPipes&1)) {
+        static const uint32_t regs[] {0x7B008,0x7B808,0x6B000,0x6B004,0x6B008,0x6B00C,0x6B010,0x6B014,
+            0x6B030,0x6B034,0x6B090,0x6B094,0x6B0D8,0x6B400,0x6B404,0x6B894,0x6BC00,
+            0x46010,0x46014,0x164280,0x164284,0x164288,0x16428C,0x164290,
+            0xC7200,0xC7204,0xC8250,0xC8254,0xC8258,0x48400,0x51004,0x46070,0x46008,
+            0x44300,0x45008,0x4500C,0x45500,0x45504,0x7017C,0x7027C,0x7037C,
+            0x162028,0x6C028,0x6C100,0x6C104,0x6C10C,0x6C120,0x6C124,0x6C128,0x64C04,
+            0x6C804,0x6C014,0x6C894,0x6C888,0x6C890,0x6C89C,0x6C898};
+        auto words=static_cast<uint32_t *>(IOMalloc(sizeof(regs)*2));
+        if(words) {
+            for(unsigned i=0;i<arrsize(regs);++i){words[2*i]=regs[i];words[2*i+1]=io.read(regs[i]);}
+            pci->setProperty("WEXDisplay13DSIBoot",words,sizeof(regs)*2);
+            if(checkKernelArgument("-wex-dsi-audit")) {
+                // Decode only already collected words. Overlapping sources
+                // must agree; this summary is not a stable adoption certificate.
+                const auto cached=[&](uint32_t reg,uint32_t &value) {
+                    uint32_t bootValue=0;const bool found=AlderLakeN::value(result,reg,bootValue);
+                    for(unsigned i=0;i<arrsize(regs);++i)if(regs[i]==reg) {
+                        value=words[2*i+1];return !found || value==bootValue;
+                    }
+                    value=bootValue;return found;
+                };
+                uint32_t dssm=UINT32_MAX;cached(0x51004,dssm);
+                const uint32_t references[]={24000,19200,38400};const auto index=(dssm>>29)&7;
+                auto decoded=XELP::DSI::decodeReadout(cached,index<3?references[index]:0);
+                pci->setProperty("WEXDSIReadout",&decoded,sizeof(decoded));
+            }
+            IOFree(words,sizeof(regs)*2);
+        }
+    }
+    auditDSIBoot(pci,io.base,io.length,result,barReady && reservationReady);
+    if(checkKernelArgument("-wex-dsi-hdmi-test")) {
+        auto handoff=Display13DSITrial::transfer(io,barReady && xelpMemoryMatches(pci),result,xelpMemory,board.hdmi,display13ClockVariant());
+        pci->setProperty("WEXDisplay13DSIHandoff",&handoff,sizeof(handoff));
+        AlderLakeN::readDisplay(io,barReady,result);
+        pci->setProperty("WEXDisplay13DSIAfter",&result,sizeof(result));
+    }
     // Bounded pre-native evidence for selected fixed TC ports, including ports
     // which firmware owns without routing a transcoder to them.
     uint32_t bootTC[1+4*8] {1},bootPower=0;
@@ -3946,22 +4245,35 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         pci->setProperty("WEXDisplay13TCBootPorts",bootTC,sizeof(bootTC));
     }
 
-	bool bootstrapReady=true;
-	if(displayRequested && linearTest && (result.activePipes&(result.activePipes-1))) {
-		auto parked=Display13Boot::normalize(io,result,barReady && Display13FBTopology::multiOutputWiring(board) && xelpMemoryMatches(pci),board,xelpMemory);
+    bool mirrorPrepared=false,mirrorFailed=false;
+    if(displayRequested && linearTest && board.dsi && result.activePipes) {
+        auto parked=Display13Boot::normalizeDSIMirror(io,result,barReady && reservationReady && xelpMemoryMatches(pci),
+            board,xelpMemory,dsiProfile,snapshot->normalize);
+        pci->setProperty("WEXDSIMirrorNormalize",&parked,sizeof(parked));
+        mirrorPrepared=parked.status==Display13Boot::Status::Complete;
+        mirrorFailed=!mirrorPrepared;
+        AlderLakeN::readDisplay(io,barReady,result);
+    }
+    if(displayRequested && board.dsi)
+        XELP::DSI::captureBoot(io,result,dsiProfile,xelpMemory,barReady && reservationReady && !mirrorFailed,dsiBoot,mirrorPrepared);
+	bool bootstrapReady=!board.dsi || dsiBoot.usable();
+	if(!board.dsi && displayRequested && linearTest && (result.activePipes&(result.activePipes-1))) {
+		auto parked=Display13Boot::normalize(io,result,barReady && Display13FBTopology::multiOutputWiring(board) && xelpMemoryMatches(pci),board,xelpMemory,snapshot->normalize);
 		pci->setProperty("N97DualGOPNormalize",&parked,sizeof(parked));
-		result=AlderLakeN::readDisplay(io,barReady);
+		AlderLakeN::readDisplay(io,barReady,result);
 		pci->setProperty("N97DualGOPAfter",&result,sizeof(result));
 		bootstrapReady=parked.status==Display13Boot::Status::Complete;
 	}
     if(displayRequested && linearTest && bootstrapReady && Display13FBTopology::multiOutputWiring(board)) {
-        auto unused=Display13Boot::releaseUnusedTC(io,result,barReady && xelpMemoryMatches(pci),board);
+        auto unused=Display13Boot::releaseUnusedTC(io,result,barReady && xelpMemoryMatches(pci),board,
+            board.dsi ? &dsiBoot.source : nullptr);
         pci->setProperty("WEXDisplay13UnusedTC",&unused,sizeof(unused));
         bootstrapReady=unused.status==Display13Boot::Status::Complete;
     }
 	if(displayRequested && bootstrapReady) {
 		uint32_t trans=UINT32_MAX;
-		if(AlderLakeN::value(result,0x60400,trans))bootDDI=Display13FBTopology::bootstrapDDI(board,
+        if(board.dsi)bootDDI=0;
+		else if(AlderLakeN::value(result,0x60400,trans))bootDDI=Display13FBTopology::bootstrapDDI(board,
 			result.status==AlderLakeN::ReadoutStatus::Complete,result.poweredPipes,result.activePipes,trans,true);
 		connector[5]=bootDDI;pci->setProperty("N97NativeBootConnector",connector,sizeof(connector));
 	}
@@ -3976,8 +4288,8 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 		auto linear=AlderLakeN::reinitializeLinear(io,result,barReady && xelpMemoryMatches(pci),bootDDI,
             AlderLakeN::GOPProtocol::TMDS,bootDDI>=3 ? &tc : nullptr);
 		pci->setProperty("N97Display13Linear",&linear,sizeof(linear));
-		auto after=AlderLakeN::readDisplay(io,barReady);
-		pci->setProperty("N97Display13After",&after,sizeof(after));
+		AlderLakeN::readDisplay(io,barReady,result);
+		pci->setProperty("N97Display13After",&result,sizeof(result));
 		SYSLOG("igfx", "AlderLakeN Display13 linear status=%u pipe=%u writes=%u frames=%u..%u restored=%u",
 			static_cast<uint32_t>(linear.status),linear.pipe,linear.writes,linear.framesBefore,linear.framesAfter,linear.restored);
 		if (checkKernelArgument("-wex-adln-scanout")) {
@@ -4017,7 +4329,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 				if (!predecessor) break;
 				bzero(addresses,addressBytes);
 				bzero(predecessor,addressBytes);
-				auto lease=AlderLakeN::leaseGOPGGTT(io,after,predecessor,barReady && xelpMemoryMatches(pci),xelpMemory);
+				auto lease=AlderLakeN::leaseGOPGGTT(io,result,predecessor,barReady && xelpMemoryMatches(pci),xelpMemory);
 				pci->setProperty("N97GGTTLease",&lease,sizeof(lease));
 				if (lease.status!=1) {scan.status=uint64_t(AlderLakeN::ScanoutStatus::BusyGGTT);break;}
 				for (unsigned b=0;b<2;++b) {
@@ -4051,8 +4363,8 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 				}
 				if (scan.buffers!=2) break;
 				allocation[0]=8;
-				auto state=AlderLakeN::readDisplay(io,barReady);
-				scan=AlderLakeN::testScanout(io,state,addresses,true,predecessor);
+				AlderLakeN::readDisplay(io,barReady,result);
+				scan=AlderLakeN::testScanout(io,result,addresses,true,predecessor);
 				scan.buffers=2;
 			} while(false);
 			scan.pciCommand=command;scan.descriptorOptions=descriptorOptions;
@@ -4077,10 +4389,12 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 	if (gtTest) {
 		uint32_t edram=UINT32_MAX;
 		auto gt=AlderLakeN::readGT(io,barReady && xelpMemoryMatches(pci),
-			adlnNativeRequested ? &edram : nullptr,adlpRenderRequested ? XELP::decodeADLPGT : nullptr);
+			adlnNativeRequested ? &edram : nullptr,adlpRenderRequested ? XELP::decodeMobileGT : nullptr);
 		if (adlnNativeRequested) {
             adlnNativeSubslices=gt.resources.nativeSubslices; adlnL3Banks=gt.resources.l3Banks; adlnNativeEUs=gt.resources.eus;
             renderReady=gt.status==AlderLakeN::GTStatus::Complete && !(edram&1);
+            mobilePrimaryVCS2 = renderReady && adlpRenderRequested &&
+                XELP::primaryMobileVideoEngine(gt.fuses[4]) == XELP::VideoEngine::VCS2;
             pci->setProperty("N97NativeEDRAM",edram,32);
 		}
 		pci->setProperty("N97GTReadout",&gt,sizeof(gt));
@@ -4090,7 +4404,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 			gt.resources.eus,gt.resources.l3Banks);
 	}
     if(displayRequested) {
-        auto display=AlderLakeN::readDisplay(io,barReady);
+        AlderLakeN::readDisplay(io,barReady,result);
         auto optionProperty=pci->getProperty("IOMemoryDescriptorOptions");
         auto opts=OSDynamicCast(OSNumber,optionProperty);
         const uint64_t mapperOptions=opts ? opts->unsigned64BitValue() : 0;
@@ -4099,16 +4413,19 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
             ((!optionProperty || opts) && !mapperOptions && !systemMapper);
         uint64_t mapperAdmission[] {1,mapperOptions,systemMapper,physicalOptions};
         IORegistryEntry::getRegistryRoot()->setProperty("N97NativeMapperAdmission",mapperAdmission,sizeof(mapperAdmission));
-        const bool dp=bootDDI<7 && (board.dp&(1U<<bootDDI));
-        const auto protocol=dp?AlderLakeN::GOPProtocol::DP:AlderLakeN::GOPProtocol::TMDS;
+        const bool dp=bootDDI<7 && (board.links()&(1U<<bootDDI));
+        const auto protocol=bootDDI<2 && (board.panel&(1U<<bootDDI)) ? AlderLakeN::GOPProtocol::EDP :
+            dp?AlderLakeN::GOPProtocol::DP:AlderLakeN::GOPProtocol::TMDS;
         auto tc=Display13TC::Boot::capture(io,barReady && bootDDI>=3 && xelpMemoryMatches(pci),bootDDI,0,dp);
         if(bootDDI>=3 && bootDDI<7)pci->setProperty("WEXDisplay13TCBoot",&tc,sizeof(tc));
         AlderLakeN::LinearPlan bootPlan;
         uint32_t sourceProof[]={1,bootDDI,uint32_t(protocol),uint32_t(AlderLakeN::linearPlan(
-            display,bootPlan,bootDDI,protocol,bootDDI>=3?&tc:nullptr)),tc.valid()};
-        pci->setProperty("N97NativeBootSource",sourceProof,sizeof(sourceProof));
-        const bool prefix=Display13Boot::reservedPrefix(io,display,bootstrapReady,bootDDI,xelpMemory,
-            bootDDI>=3 ? &tc : nullptr,protocol);
+            result,bootPlan,bootDDI,protocol,bootDDI>=3?&tc:nullptr)),tc.valid()};
+        if(!board.dsi)pci->setProperty("N97NativeBootSource",sourceProof,sizeof(sourceProof));
+        const bool prefix=board.dsi ? bootstrapReady && XELP::DSI::verifyBootPrefix(io,dsiBoot,xelpMemory) :
+            Display13Boot::reservedPrefix(io,result,bootstrapReady,bootDDI,xelpMemory,
+                bootDDI>=3 ? &tc : nullptr,protocol);
+        if(board.dsi)pci->setProperty("WEXDSIBootPrefix",&dsiBoot,sizeof(dsiBoot));
         auto aperture=pci->getDeviceMemoryWithRegister(0x18);
         const bool memoryReady=
             aperture && aperture->getLength()==0x10000000 && page_size==4096 &&
@@ -4118,6 +4435,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
         // FB can adopt its boot memory without initializing a render engine.
         // Keep the stricter GT certificate for every accelerator consumer.
         display13BootReady=prefix && memoryReady;
+        if(display13BootReady && !Display13FBTopology::deferredBootPrepare(board,adlpDisplaySelected))display13PreparedDDI=bootDDI;
         adlnNativeReady=renderReady && display13BootReady;
         pci->setProperty("WEXDisplay13BootReady",display13BootReady);
         pci->setProperty("N97NativePreflight",adlnNativeReady);
@@ -4142,8 +4460,8 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 			if (!aperture || aperture->getLength()!=0x10000000) break;
 			predecessor=static_cast<uint64_t *>(IOMalloc(bytes));
 			if (!predecessor) break;
-			auto state=AlderLakeN::readDisplay(io,true);
-			auto lease=AlderLakeN::leaseGOPGGTT(io,state,predecessor,true,xelpMemory);
+			AlderLakeN::readDisplay(io,true,result);
+			auto lease=AlderLakeN::leaseGOPGGTT(io,result,predecessor,true,xelpMemory);
 			pci->setProperty("N97GPULease",&lease,sizeof(lease));
 			if (lease.status!=1) {gpu.status=uint64_t(AlderLakeN::GPUStatus::BusyGGTT);break;}
 			buffer=IOBufferMemoryDescriptor::withOptions(kIODirectionInOut|kIOMemoryMapperNone,AlderLakeN::GPUBytes,4096);
@@ -4170,6 +4488,7 @@ void XE::adlnBootstrap(IOPCIDevice *pci) {
 			gpu.status,gpu.stage,gpu.engineWrites,gpu.head,gpu.tail,gpu.result,gpu.token,gpu.retained);
 	}
 
+    IOFree(snapshot,sizeof(*snapshot));
 	map->release();
 }
 
@@ -4186,14 +4505,17 @@ bool XE::xelpBindProbe(void *controller) {
         config.legacy=tglTCProbeMask();config.typeC=tglTCWiring.typeC;config.excluded=tglTCWiring.excluded;
         config.legacyBackend=tglAUXParentMask;
     } else {
+        auto external=adlnOutputWiring;external.dsi=0;
+        const bool dsi=adlnOutputWiring.dsi!=0;
         if(!display13FBTopologyHooksReady || controller!=adlnTopologyController ||
-            !Display13FBTopology::supportedWiring(adlnOutputWiring,xeProfile.display==XELP::Display::XeLPD,display13ComboDP()) ||
-            ((adlnOutputWiring.selected()&0x78) && (!display13TCProbeReady || !display13FBTCHooksReady)) ||
-            ((adlnOutputWiring.dp&0x78) && !display13TCDPProbeReady) ||
-            ((adlnOutputWiring.dp&3) && !display13DPProbeReady) ||
-            (adlnOutputWiring.dp && (!display13FBSSTHooksReady || !display13FBAUXHooksReady)))return false;
-        config.combo=adlnOutputWiring.selected()&3;config.comboBackend=3;
-        config.legacy=adlnOutputWiring.selected()&0x78;config.legacyBackend=config.legacy?0x78:0;
+            (dsi && (!adlnOutputWiring.described() || !__atomic_load_n(&dsiResourcesReady,__ATOMIC_ACQUIRE))) ||
+            !Display13FBTopology::supportedWiring(dsi?external:adlnOutputWiring,xeProfile.display==XELP::Display::XeLPD,false,display13ComboDP()))return false;
+        // Compat pins the physical records its ABI can represent. Runtime
+        // hook/connection checks belong to the port and never change that binding.
+        config.combo=(adlnOutputWiring.selected()&~adlnOutputWiring.dsi)&3;config.comboBackend=3;
+        config.typeC=display13DPAltProbeReady ? adlnOutputWiring.typeC : 0; // Pre-Alt ABI3 rejects nonzero typeC.
+        config.legacy=(adlnOutputWiring.selected()&0x78)&~adlnOutputWiring.typeC;
+        config.legacyBackend=(config.legacy|config.typeC)?0x78:0;
     }
     const bool bound=config.valid() && reinterpret_cast<XELP::ConfigureProbe>(xelpProviderConfigureProbe)(controller,&config);
     IORegistryEntry::getRegistryRoot()->setProperty("XELPSharedProbeBound",bound);
@@ -4223,6 +4545,12 @@ bool XE::xelpInstallHostRPS(KernelPatcher &patcher,size_t index,mach_vm_address_
 }
 
 void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
+	if(checkKernelArgument("-wex-flip-trace")) {
+		flipTraceEnabled=true;
+		if(auto live=OSSerializer::forTarget(nullptr,flipTraceSerialize)) {
+			IORegistryEntry::getRegistryRoot()->setProperty("WEXFlipTrace",live);live->release();
+		}
+	}
 	// This must precede tglLoadHDMIWiring, tglPrepareMMIOUC and TGL FIA reads.
 	auto physicalGPU = OSDynamicCast(IOPCIDevice, info->videoBuiltin);
 	selectProfile(XELP::deviceProfile(physicalGPU));
@@ -4252,7 +4580,7 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
                 void delay() {IODelay(100);}
             } io {reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress())};
             uint32_t edram=UINT32_MAX;
-            auto gt=AlderLakeN::readGT(io,true,&edram,XELP::decodeADLPGT);
+            auto gt=AlderLakeN::readGT(io,true,&edram,XELP::decodeMobileGT);
             physicalGPU->setProperty("ADLPGTBoot",&gt,sizeof(gt));
             physicalGPU->setProperty("ADLPEDRAM",edram,32);
             uint32_t registers[][2] {
@@ -4267,8 +4595,12 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
             };
             for(auto &reg:registers)reg[1]=io.read(reg[0]);
             physicalGPU->setProperty("ADLPDisplayBoot",registers,sizeof(registers));
-            auto display=AlderLakeN::readDisplay(io,true);
-            physicalGPU->setProperty("ADLPScanoutBoot",&display,sizeof(display));
+            auto display=static_cast<AlderLakeN::DisplayReadout *>(IOMalloc(sizeof(AlderLakeN::DisplayReadout)));
+            if(display) {
+                AlderLakeN::readDisplay(io,true,*display);
+                physicalGPU->setProperty("ADLPScanoutBoot",display,sizeof(*display));
+                IOFree(display,sizeof(*display));
+            } else physicalGPU->setProperty("ADLPReadoutAllocationFailed",true);
             // ADLP_EDP_READOUT: firmware eDP path, PPS/backlight/PSR and sink DPCD.
             static ADLPEDPReadout::Result edp;
             ADLPEDPReadout::capture(io,edp,!checkKernelArgument("-wex-adlp-readout-noaux"));
@@ -4284,12 +4616,12 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
         xelpReadFirmware(physicalGPU); // VBT/OpRegion only; publishes TGLVBT
         return;
     }
-    if(display12SmallGTDetected && XELP::display12SmallGTDevice(xeProfile.identity) &&
+    if(((display12SmallGTDetected && XELP::display12SmallGTDevice(xeProfile.identity)) || tglGT2Detected) &&
        !xeProfile.overridden() && physicalGPU &&
-       XELP::hostOS(XELP::kernelOS(version)) && (physicalGPU->configRead16(4)&2)) {
+       (XELP::hostOS(XELP::kernelOS(version)) || (tglGT2Detected && XELP::kernelOS(version)==XELP::OS::Donor)) && (physicalGPU->configRead16(4)&2)) {
         // Gen12 forcewake/fuse coordinates are shared with the existing reader.
-        // Its ADL-N profile verdict is not used to admit Display12 GT1. No engine,
-        // GGTT, display, PLL or reset programming is performed here.
+        // GT2 uses the mobile decoder. The small GT has its own capacity
+        // check below. The reader only acquires ForceWake and samples state.
         auto map=physicalGPU->mapDeviceMemoryWithRegister(0x10,kIOMapInhibitCache);
         if(map && map->getVirtualAddress() && map->getLength()==0x1000000) {
             struct IO {
@@ -4300,13 +4632,21 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
                 void delay() {IODelay(100);}
             } io {reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress())};
             uint32_t edram=UINT32_MAX;
-            auto gt=AlderLakeN::readGT(io,true,&edram);
-            display12SmallGTReady=XELP::decodeSmallGT(gt.fuses,display12SmallGT) &&
-                (gt.status==AlderLakeN::GTStatus::Complete || gt.status==AlderLakeN::GTStatus::ProfileMismatch) &&
+            auto gt=AlderLakeN::readGT(io,true,&edram,tglGT2Detected ? XELP::decodeMobileGT : nullptr);
+            const bool readoutReady=(gt.status==AlderLakeN::GTStatus::Complete || gt.status==AlderLakeN::GTStatus::ProfileMismatch) &&
                 gt.requestedMask==3 && gt.releasedMask==3 && !gt.releaseFailedMask && edram==0;
-            physicalGPU->setProperty(adlsDisplaySelected?"ADLSGTQualified":"XELPSmallGTQualified",display12SmallGTReady);
-            physicalGPU->setProperty(adlsDisplaySelected?"ADLSGTBoot":"XELPSmallGTBoot",&gt,sizeof(gt));
-            physicalGPU->setProperty(adlsDisplaySelected?"ADLSEDRAM":"XELPSmallGTEDRAM",edram,32);
+            display12SmallGTReady=display12SmallGTDetected && readoutReady && XELP::decodeSmallGT(gt.fuses,display12SmallGT);
+            tglGT2Ready=tglGT2Detected && readoutReady && gt.status==AlderLakeN::GTStatus::Complete;
+            if(tglGT2Detected) {
+                tglGT2Resources=tglGT2Ready ? gt.resources : XELP::GTResources {};
+                mobilePrimaryVCS2 = tglGT2Ready &&
+                    XELP::primaryMobileVideoEngine(gt.fuses[4]) == XELP::VideoEngine::VCS2;
+                physicalGPU->setProperty("TGLGT2Qualified",tglGT2Ready);
+                physicalGPU->setProperty("TGLGT2Boot",&gt,sizeof(gt));
+            }
+            if(display12SmallGTDetected)physicalGPU->setProperty(adlsDisplaySelected?"ADLSGTQualified":"XELPSmallGTQualified",display12SmallGTReady);
+            if(display12SmallGTDetected)physicalGPU->setProperty(adlsDisplaySelected?"ADLSGTBoot":"XELPSmallGTBoot",&gt,sizeof(gt));
+            if(display12SmallGTDetected)physicalGPU->setProperty(adlsDisplaySelected?"ADLSEDRAM":"XELPSmallGTEDRAM",edram,32);
             if(adlsDisplaySelected) {
                 uint32_t registers[][2] {
                     {0x42000,0},{0x45404,0},{0x45450,0},{0x45454,0},
@@ -4322,7 +4662,7 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
                 for(auto &reg:registers)reg[1]=io.read(reg[0]);
                 physicalGPU->setProperty("ADLSDisplayBoot",registers,sizeof(registers));
             }
-            SYSLOG("igfx","Display12 small-GT boot readout status=%u fuses=%x/%x/%x/%x/%x release=%x/%x",
+            SYSLOG("igfx","Display12 GT boot readout status=%u fuses=%x/%x/%x/%x/%x release=%x/%x",
                 static_cast<unsigned>(gt.status),gt.fuses[0],gt.fuses[1],gt.fuses[2],gt.fuses[3],gt.fuses[4],
                 gt.releasedMask,gt.releaseFailedMask);
         }
@@ -4378,6 +4718,11 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 						{0x1638A0, 0}, {0x163890, 0}, {0x163894, 0}};
 					auto base = reinterpret_cast<volatile uint8_t *>(mmio->getVirtualAddress());
 					if (!adlsDisplaySelected && base && mmio->getLength() >= 0x1638A4) {
+                        if (mmio->getLength() >= 0x164294) {
+                            const auto read = [&](uint32_t reg) { return *reinterpret_cast<volatile uint32_t *>(base + reg); };
+                            captureTGLBootPanels(read);
+                        }
+
 						for (auto &reg : registers)
 							reg[1] = *reinterpret_cast<volatile uint32_t *>(base + reg[0]);
 						pci->setProperty("TGLBootPortRegisters", registers, sizeof(registers));
@@ -4393,6 +4738,28 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	}
 }
 
+bool XE::isGraphicsStack(size_t index) const {
+    return index!=KernelPatcher::KextInfo::Unloaded &&
+        (index==kextAppleIntelTGLCompat.loadIndex || index==kextIntelTGL.loadIndex || index==kextIntelTGLFb.loadIndex);
+}
+
+bool XE::isIntelDonor(size_t index) const {
+    return (currentFramebuffer && currentFramebuffer->loadIndex==index) ||
+        (currentGraphics && currentGraphics->loadIndex==index);
+}
+
+bool XE::isIntelFramebuffer(size_t index) const {
+    return currentFramebuffer && currentFramebuffer->loadIndex==index;
+}
+
+bool XE::requiresIntelProvider() const {
+    return !adlpLoadOnly && (tglRequested || display13FramebufferRequested);
+}
+
+bool XE::isIntelProvider(size_t index) const {
+    return requiresIntelProvider() && kextAppleIntelTGLCompat.loadIndex==index;
+}
+
 bool XE::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
     // No full donor patch set or native display/GT dispatcher in this stage.
     if(adlpLoadOnly) {
@@ -4400,7 +4767,7 @@ bool XE::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t add
             return processADLPLoadOnly(patcher,index,address,size);
         return false;
     }
-    if((tglRequested || display13FramebufferRequested) && kextAppleIntelTGLCompat.loadIndex==index) {
+    if(isIntelProvider(index)) {
         const auto probe=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN17AppleIntelPortHAL13probePortModeEv",address,size);
         patcher.clearError();
         const auto configure=patcher.solveSymbol<mach_vm_address_t>(index,"_xelpConfigureDisplay",address,size);
@@ -4413,8 +4780,12 @@ bool XE::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t add
             patcher.clearError();
             display13DPProbeReady=query>=address && query-address<size &&
                 XELP::display13ProbeCapable(reinterpret_cast<XELP::QueryProbeCapabilities>(query));
+            display13PanelProbeReady=query>=address && query-address<size &&
+                XELP::display13PanelProbeCapable(reinterpret_cast<XELP::QueryProbeCapabilities>(query));
             display13TCProbeReady=query>=address && query-address<size &&
                 XELP::display13TCProbeCapable(reinterpret_cast<XELP::QueryProbeCapabilities>(query));
+            display13DPAltProbeReady=query>=address && query-address<size &&
+                XELP::display13DPAltProbeCapable(reinterpret_cast<XELP::QueryProbeCapabilities>(query));
             display13TCDPProbeReady=query>=address && query-address<size &&
                 XELP::display13TCDPProbeCapable(reinterpret_cast<XELP::QueryProbeCapabilities>(query));
         }
@@ -4442,9 +4813,15 @@ bool XE::processKext(KernelPatcher &patcher, size_t index, mach_vm_address_t add
 			return processAlderLakeNLoadOnly(patcher, index, address, size);
 		return processTGLAccelerator(patcher, index, address, size);
 	}
-	return processKextFull(patcher, index, address, size);
+	// Render must not retain the Display12 framebuffer installer's large
+	// stack frame while entering the accelerator installer in DEBUG builds.
+	if (tglRequested && tglActive && currentGraphics && currentGraphics->loadIndex == index)
+		return processTGLAccelerator(patcher, index, address, size);
+	return false;
 }
 
+static bool dsiCachePath(OSObject *);
+static bool dsiLifecycleTarget(IOService *,OSObject *);
 static bool adlnWriterMappingBound();
 namespace {
 struct Display13GMBusScope {
@@ -4485,12 +4862,30 @@ struct Display13FBPipeContext {
     uint64_t watermarkClockHz {};
 };
 struct Display13FBPowerContext {
+    // Publish with IRQ state only under a quiesced adoption/retirement boundary.
+    // No DSI binding is installed until the complete adoption backend exists.
+    Display13Transcoder::Bindings transcoders;
+    uint32_t clippedDSIBootSize {};
+    XELP::DSI::Readout bootDSI; // Captured before handoff; not an implicit admission flag.
+    OSObject *dsiPort {}; // Retained after source-qualified native mode binding.
+    uint32_t dsiNativeWriters {}; // Owner-lock count; cursor bodies may wait without the FB mutex.
     IOSimpleLock *tcBankLock {};
     bool tcSupported {},tcBankFaulted {};
     Display13TC::Mode tcMode[4];
     OSObject *tcObject[4] {};
     uint32_t tcBusy[4] {};
     bool tcSignalReady[4] {};
+    IOLock *panelLock {};
+    Display13Panel::State panel;
+    bool panelFaulted {};
+    bool bootPanel {};
+    OSObject *firmwareLink {}; // Borrowed from the adopted path. Cleared before port stop.
+    // A physical boot panel carries this obligation independently of the
+    // firmware link's fastset eligibility. Only a stopped plain-link check
+    // consumes it; teardown, unreadable state and native DSC training do not.
+    bool bootPanelDSCCheckPending {};
+    bool bootPanelCMTGSecondary {};
+    Display13FBMemory::Readout firmwarePlane; // Complete only while the original slot is eligible.
     bool bootDP {}; // Board protocol captured with the protected boot reference.
     Display13TC::DPRetainedLink tcDPLink[4];
     Display13FBPipeContext pipe[3];
@@ -4501,8 +4896,16 @@ struct Display13FBPowerContext {
     Display13WM::Latency latency;
     bool watermarkFaulted {};
     bool engineEnabled {};
+    // Shared reset generation; output callbacks consume it independently.
+    uint32_t restoreEpoch {};
+    bool restorePending {};
     volatile uintptr_t arbitrationWriterBase {}; // Qualified in sleepable engine context.
     IOLock *lock {};
+    // Borrow only while lock is held, and finish consuming the snapshot
+    // before releasing it or calling a native operation that can reenter.
+    AlderLakeN::DisplayReadout displayScratch;
+    // Failure-only receipt, filled and copied to IORegistry while lock is held.
+    uint64_t wmGeometryScratch[56] {};
     void *power {}, *controller {}, *access {};
     IOMemoryMap *map {}; // Owned mapping remains valid even on native start failure.
     uint32_t sequence {}, errors {}, writes {}, firstFaultLine {};
@@ -4514,6 +4917,8 @@ struct Display13FBPowerContext {
     uint64_t powerContext[24] {1}; // Bounded CPU-only execution-context evidence.
 };
 static Display13FBPowerContext display13FBPower;
+#include "kern_dsi_adapter_state.inc"
+
 // AlderLakeN start bypasses the generic TGL framebuffer path and its power sampler.
 // Use the retained, uncached BAR owner. These GT mirrors require no forcewake,
 // mailbox transaction, MMIO write or native policy intervention.
@@ -4581,7 +4986,7 @@ struct Display13FBIRQContext {
 	IOSimpleLock *lock {};
 	IOService *controller {};
 	Display13FBIRQ::State state;
-	unsigned handlers {},softwareHandlers {};bool quiescing {};uint32_t blockedPipes {};
+	unsigned handlers {},softwareHandlers {};bool quiescing {},powerLost {},rearmPending {};uint32_t blockedPipes {};
 	uintptr_t softwareThread {};
 	Display13FBIRQ::HandlerScopes scopes;
 	volatile uint32_t admittedPipes {}; // Release-published after actual path/backing proof.
@@ -4611,7 +5016,7 @@ static uint32_t adlnSharedGT(const void *controller) {
 // validation; they never follow native map objects or read GGTT entries.
 static bool display13FBAssociations(const void *controller,size_t controllerBytes,
                              const void *fb,size_t fbBytes,uintptr_t owner) {
- if(!Display13FBMemory::associations(controller,controllerBytes,fb,fbBytes,owner,true))return false;
+ if(!Display13FBMemory::associations(controller,controllerBytes,fb,fbBytes,owner,true,dsiLogicalSurface(fb)))return false;
  const auto surface=Display13FBMemory::field<uintptr_t>(fb,0x4348);
  return Display13FBMemory::publishedSurface(display13FBPower.pipe,fb,surface);
 }
@@ -4629,7 +5034,7 @@ static TGLFBBinding::Readout adlnInspectPathBinding(IOService *fb,OSObject *path
 	const TGLFBBinding::Objects objects {
 		{controller,controller->getMetaClass()->getClassSize()}, {fb,fb->getMetaClass()->getClassSize()},
 		{path,path->getMetaClass()->getClassSize()}, {plane,plane ? plane->getMetaClass()->getClassSize() : 0},
-		{port,port ? port->getMetaClass()->getClassSize() : 0}, display13FBExpectedOwner(controller)
+		{port,port ? port->getMetaClass()->getClassSize() : 0}, display13FBExpectedOwner(controller),dsiLogicalSurface(fb)
 	};
 	return TGLFBBinding::inspect(objects,platform,wiring,attached);
 }
@@ -4750,6 +5155,7 @@ static void adlnIRQRecord(uint64_t (&r)[32],unsigned event) {
 	r[29]=reinterpret_cast<uintptr_t>(c.lock);r[30]=c.handlers;r[31]=c.quiescing|(c.blockedPipes<<8)|(uint64_t(c.softwareHandlers)<<32);
 }
 
+
 // These operations run under the display owner lock. AUX power qualification
 // needs the TC bank lock but never enters the native port or power callbacks.
 struct Display13FBTCAuxIO {
@@ -4767,7 +5173,8 @@ struct Display13FBTCAuxIO {
         if(!admitted(tc))return false;
         const auto pw=read(Display13Power::Driver),buffer=read(0x64300+0x100*tc),mode=read(0x161500+4*tc);
         return pw!=UINT32_MAX && buffer!=UINT32_MAX && mode!=UINT32_MAX && (pw&5)==5 &&
-            (buffer&64) && (mode&7)==4;
+            (buffer&64) && (mode&4) && Display13TC::Port::modeMatches(mode,
+                display13FBPower.tcMode[tc].selectedMode==3?3:4);
     }
     bool auxPowered(unsigned candidate) const {
         if(!admitted(candidate))return false;const auto value=read(Display13Power::AUX);
@@ -4805,6 +5212,16 @@ struct Display13FBPowerIO {
 		*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+r)=v;
 	}
 	void delayUs(unsigned us) { IODelay(us); }
+};
+// Panel adapter may touch only PPS readback, PWM and the documented on WA.
+// PPS control itself remains donor-owned; do not broaden the common power IO.
+struct Display13FBPanelIO : Display13FBPowerIO {
+ explicit Display13FBPanelIO(IOMemoryMap *m):Display13FBPowerIO{m} {}
+ void write(uint32_t r,uint32_t v) {
+  if(r==0xC2020 || r==0xC8250 || r==0xC8254 || r==0xC8258)
+   *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+r)=v;
+  else Display13FBPowerIO::write(r,v);
+ }
 };
 // The static boot reader selects powered banks and fixed Display13 offsets.
 // Broader read access does not expand the power-only write allowlist above.
@@ -4858,11 +5275,27 @@ struct Display13FBTCIO : Display13FBTCAuxIO {
         const auto pll=read(p.pll);
         return pll!=UINT32_MAX && !(pll&0xcc000000U) && !c.tcSignalReady[tc];
     }
-    bool owned(unsigned ddi) {
+    bool retainedOwned(unsigned ddi) {
+        if(ddi!=tc+3 || !powerHeld())return false;
         const auto &m=display13FBPower.tcMode[tc];
-        return ddi==tc+3 && powerHeld() && m.phase==Display13TC::Mode::Phase::Active &&
-            m.ownership.active && m.ownership.identity==reinterpret_cast<uintptr_t>(object) &&
-            Display13FBMemory::field<uint32_t>(object,0x550)==4;
+        const auto native=Display13FBMemory::field<uint32_t>(object,0x550);
+        return (m.phase==Display13TC::Mode::Phase::Active || m.phase==Display13TC::Mode::Phase::Cleanup) &&
+            (m.selectedMode==3 || m.selectedMode==4) &&
+            (native==m.selectedMode || (m.phase==Display13TC::Mode::Phase::Cleanup && !native)) &&
+            m.ownership.active && m.ownership.owner==m.controller &&
+            m.ownership.identity==reinterpret_cast<uintptr_t>(object) && m.ownership.port.ddi==ddi &&
+            retainedHardwareOwner(m.ownership.port.buffer);
+    }
+    bool retainedHardwareOwner(uint32_t reg) {
+        const auto buffer=read(reg);return buffer!=UINT32_MAX && (buffer&64);
+    }
+    bool owned(unsigned ddi) {
+        if(!retainedOwned(ddi))return false;
+        const auto &m=display13FBPower.tcMode[tc];
+        return m.phase==Display13TC::Mode::Phase::Active &&
+            Display13FBMemory::field<uint32_t>(object,0x550)==m.selectedMode &&
+            Display13TC::Port::modeMatches(read(m.ownership.port.ready),m.selectedMode) &&
+            (m.selectedMode!=3 || m.lanes.unchanged(*this,m.ownership.port));
     }
     bool quiescent(unsigned ddi) {
         if(ddi!=tc+3 || !accessHeld())return false;
@@ -4875,6 +5308,17 @@ struct Display13FBTCIO : Display13FBTCAuxIO {
             if((clock>>28)==ddi+3 && (conf&0xc0000000))return false;
         }
         return true;
+    }
+    bool modeQuiescent(uintptr_t controller,uintptr_t port,unsigned ddi) {
+        auto &c=display13FBPower;
+        if(controller!=reinterpret_cast<uintptr_t>(c.controller) || port!=reinterpret_cast<uintptr_t>(object) ||
+           ddi!=tc+3 || c.tcBusy[tc] || c.bridge.nativeDDIRefs(ddi) || c.bridge.nativeAUXRefs(ddi) ||
+           !quiescent(ddi))return false;
+        // 0x570 belongs to cached AGDCDPLinkConfig, cleared by the native
+        // resetSoftwareState callback. It is not an outstanding-use count.
+        Display13TC::Port p;Display13TC::Port::resolve(ddi,p);
+        const auto pll=read(p.pll),aux=read(0x64310+0x100*tc);
+        return pll!=UINT32_MAX && aux!=UINT32_MAX && !(pll&0xcc000000) && !(aux&0x80000000);
     }
     void delayUs(unsigned us){IODelay(us);}
 };
@@ -4891,6 +5335,11 @@ struct Display13FBDBUFIO {
 	uint32_t read(uint32_t reg) const {return *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg);}
 	void write(uint32_t reg,uint32_t value) {
 		for(auto allowed:Display13DBUF::regs)if(reg==allowed) {*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg)=value;return;}
+		// Cold restore writes retained primary/cursor allocation and fetch
+		// credits after restoreAllocation proves this bank is stopped/owned.
+		for(unsigned pipe=0;pipe<3;++pipe)if(reg==0x7027C+0x1000*pipe || reg==0x7017C+0x1000*pipe || reg==0x7003C+0x1000*pipe) {
+			*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg)=value;return;
+		}
 	}
 	void delayUs(unsigned us) {IODelay(us);}
 };
@@ -4956,7 +5405,7 @@ static bool adlnBeginClockGuard(Display13FBClockGuard &g) {
 		if(quiet)break;
 		if(ms<20)IOSleep(1);
 	}
-	quiet=quiet && !(io.read(Display13FBIRQ::Master)&Display13FBIRQ::Enable) && Display13FBIRQ::consumersStopped(io,7);
+	quiet=quiet && !(io.read(Display13FBIRQ::Master)&Display13FBIRQ::Enable) && Display13FBIRQ::consumersStopped(io,7,c.transcoders);
 	if(!quiet) {failure(3);adlnEndClockGuard(g,true);}
 	return quiet;
 }
@@ -5001,6 +5450,34 @@ static void adlnPublishMemory(const char *name,unsigned pipe,void *data,unsigned
     if(!first || !root->getProperty(key))root->setProperty(key,data,bytes);
 }
 
+struct Display13SurfaceIO {
+	IOMemoryMap *map;unsigned pipe;IOMemoryDescriptor *descriptor {};uint32_t options {};
+	bool memoryReady(uintptr_t mapping,uintptr_t memory,uintptr_t owner,uint64_t bytes) {
+		auto m=reinterpret_cast<OSObject *>(mapping),s=reinterpret_cast<OSObject *>(memory);
+		uint64_t q[16] {1,0,m->getMetaClass()->getClassSize(),s->getMetaClass()->getClassSize()};
+		auto publish=[&](uint64_t reason) {q[1]=reason;adlnPublishMemory("N97FBScanoutMemoryOwner",pipe,q,sizeof(q));return !reason;};
+		if(!m->metaCast("IGAccelMemoryMap") || q[2]!=0x128 ||
+		   !s->metaCast("IGAccelSysMemory") || q[3]!=0x198)return publish(1);
+		q[4]=Display13FBMemory::field<uintptr_t>(m,0x88);q[5]=Display13FBMemory::field<uintptr_t>(s,0x28);
+		q[6]=Display13FBMemory::field<uintptr_t>(m,0x18);q[7]=Display13FBMemory::field<uintptr_t>(m,0x90);
+		q[8]=Display13FBMemory::field<uintptr_t>(reinterpret_cast<void *>(owner),0x150);q[9]=Display13FBMemory::field<uint64_t>(s,0x40);
+		if(q[4]!=owner || q[5]!=owner || q[6]!=memory || q[7]!=q[8] || q[9]<bytes)return publish(2);
+		descriptor=OSDynamicCast(IOMemoryDescriptor,Display13FBMemory::field<OSObject *>(s,0xD0));
+		auto manager=Display13FBMemory::field<OSObject *>(reinterpret_cast<void *>(owner),0x1260);
+		q[10]=descriptor ? descriptor->getLength() : 0;q[11]=descriptor!=nullptr;
+		q[12]=manager ? manager->getMetaClass()->getClassSize() : 0;q[14]=reinterpret_cast<uintptr_t>(descriptor);
+		if(!descriptor || q[10]<bytes || !manager ||
+		   !manager->metaCast("IGMemoryManager") || q[12]<0x8C)return publish(3);
+		// Match native getPhysicalSegment's mapper policy.
+		options=Display13FBMemory::field<uint32_t>(manager,0x88);q[13]=options;return publish(0);
+	}
+
+	uint64_t physical(uintptr_t,uint64_t off,uint64_t &span) {
+		IOByteCount length=0;const auto p=descriptor->getPhysicalSegment(off,&length,options);span=length;return p;
+	}
+	uint64_t readPTE(uint32_t reg) {return *reinterpret_cast<volatile uint64_t *>(map->getVirtualAddress()+reg);}
+};
+
 // Caller holds the display-owner lock. Mapping is owned by PowerInit, not a
 // register-access callback with an unknown lifetime or an on-read serializer.
 static Display13FBMemory::Readout display13FBInspectMemory(IOService *fb,bool bootScanout=true,unsigned pipe=0,bool publish=true) {
@@ -5020,36 +5497,10 @@ static Display13FBMemory::Readout display13FBInspectMemory(IOService *fb,bool bo
 		if(Display13FBMemory::field<uint8_t>(fb,0x4288)!=0xFF ||
 			!adlnSharedBinding(controller,reinterpret_cast<void *>(owner)) ||
 			!Display13FBMemory::identityAvailable(c.pipe,fb,pipe))return r;
-		struct SurfaceIO {
-			IOMemoryMap *map;unsigned pipe;IOMemoryDescriptor *descriptor {};uint32_t options {};
-			bool memoryReady(uintptr_t mapping,uintptr_t memory,uintptr_t owner,uint64_t bytes) {
-				auto m=reinterpret_cast<OSObject *>(mapping),s=reinterpret_cast<OSObject *>(memory);
-				uint64_t q[16] {1,0,m->getMetaClass()->getClassSize(),s->getMetaClass()->getClassSize()};
-				auto publish=[&](uint64_t reason) {q[1]=reason;adlnPublishMemory("N97FBScanoutMemoryOwner",pipe,q,sizeof(q));return !reason;};
-				if(!m->metaCast("IGAccelMemoryMap") || q[2]!=0x128 ||
-				   !s->metaCast("IGAccelSysMemory") || q[3]!=0x198)return publish(1);
-				q[4]=Display13FBMemory::field<uintptr_t>(m,0x88);q[5]=Display13FBMemory::field<uintptr_t>(s,0x28);
-				q[6]=Display13FBMemory::field<uintptr_t>(m,0x18);q[7]=Display13FBMemory::field<uintptr_t>(m,0x90);
-				q[8]=Display13FBMemory::field<uintptr_t>(reinterpret_cast<void *>(owner),0x150);q[9]=Display13FBMemory::field<uint64_t>(s,0x40);
-				if(q[4]!=owner || q[5]!=owner || q[6]!=memory || q[7]!=q[8] || q[9]<bytes)return publish(2);
-				descriptor=OSDynamicCast(IOMemoryDescriptor,Display13FBMemory::field<OSObject *>(s,0xD0));
-				auto manager=Display13FBMemory::field<OSObject *>(reinterpret_cast<void *>(owner),0x1260);
-				q[10]=descriptor ? descriptor->getLength() : 0;q[11]=descriptor!=nullptr;
-				q[12]=manager ? manager->getMetaClass()->getClassSize() : 0;q[14]=reinterpret_cast<uintptr_t>(descriptor);
-				if(!descriptor || q[10]<bytes || !manager ||
-				   !manager->metaCast("IGMemoryManager") || q[12]<0x8C)return publish(3);
-				// Match native getPhysicalSegment's mapper policy.
-				options=Display13FBMemory::field<uint32_t>(manager,0x88);q[13]=options;return publish(0);
-			}
-
-			uint64_t physical(uintptr_t,uint64_t off,uint64_t &span) {
-				IOByteCount length=0;const auto p=descriptor->getPhysicalSegment(off,&length,options);span=length;return p;
-			}
-			uint64_t readPTE(uint32_t reg) {return *reinterpret_cast<volatile uint64_t *>(map->getVirtualAddress()+reg);}
-		} io {c.map,pipe};
+		Display13SurfaceIO io {c.map,pipe};
 		const auto reserve=owner ? Display13FBMemory::field<uint32_t>(reinterpret_cast<void *>(owner),0x13C0) : 0;
 		c.pipe[pipe].scanout=Display13FBMemory::inspectSurface(io,controller,controller->getMetaClass()->getClassSize(),
-			fb,fb->getMetaClass()->getClassSize(),owner,reserve,(c.map->getLength()-0x800000)/8*4096,xelpMemory);
+			fb,fb->getMetaClass()->getClassSize(),owner,reserve,(c.map->getLength()-0x800000)/8*4096,xelpMemory,dsiLogicalSurface(fb));
 		adlnPublishMemory("N97FBAcceleratorBacking",pipe,&c.pipe[pipe].scanout,sizeof(c.pipe[pipe].scanout));
 		const auto prefix=__atomic_load_n(&display13FBGTT.sharedPoolPrefix,__ATOMIC_ACQUIRE);
 		const bool dualReservation=prefix && prefix==reserve && adlnSysMemOwner(controller,Display13FBMemory::pool(controller));
@@ -5091,12 +5542,25 @@ static Display13FBMemory::Readout display13FBInspectMemory(IOService *fb,bool bo
 	} io {c.map};
     const auto tc=Display13TC::Boot::capture(io,bootScanout && c.bridge.bootPort>=3,c.bridge.bootPort,0);
     const bool dp=bootScanout && c.bootDP;
-    const auto source=AlderLakeN::readDisplay(io,dp);
+    auto &source=c.displayScratch;AlderLakeN::readDisplay(io,dp,source);
 	return Display13FBMemory::inspect(io,controller,controller->getMetaClass()->getClassSize(),
 		fb,fb->getMetaClass()->getClassSize(),aperture->getLength(),xelpMemory,bootScanout,display13FBExpectedOwner(controller),c.bridge.bootPort,
-        c.bridge.bootPort>=3 ? &tc : nullptr,dp?&source:nullptr);
+        c.bridge.bootPort>=3 ? &tc : nullptr,dp?&source:nullptr,
+        c.bootPanel,bootScanout && c.transcoders.dsi(0) ? &c.bootDSI : nullptr,c.clippedDSIBootSize);
 }
 }
+
+
+
+
+
+
+
+
+
+
+
+
 
 bool XE::processDisplay13Framebuffer(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
 	// All offsets and entry bytes are from the exact c004fc1a donor. Do not
@@ -5300,19 +5764,44 @@ bool XE::processDisplay13Framebuffer(KernelPatcher &patcher,size_t index,mach_vm
 	display13FBLifecycleHooksReady=processDisplay13FramebufferLifecycle(patcher,index,address,size);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBLifecycleHooksReady",display13FBLifecycleHooksReady);
 	display13FBOutputHooksReady=processDisplay13FramebufferOutput(patcher,index,address,size);
+    if(display13FBOutputHooksReady && (!adlnOutputWiring.dsi || adlnOutputWiring.links())) {
+        const char *symbol="__ZN31AppleIntelFramebufferController16hwRegsNeedUpdateEP21AppleIntelFramebufferP21AppleIntelDisplayPathP10CRTCParamsPK29IODetailedTimingInformationV2PN16AppleIntelScaler12SCALERPARAMSE";
+        const uint8_t call[]={0xe8,0x9e,0xf3,0xff,0xff,0x84,0xc0,0x74,0x3d};
+        const auto target=patcher.solveSymbol(index,symbol,address,size);
+        const bool known=size>0x4fcaa && target==address+0x4f044 &&
+            !memcmp(reinterpret_cast<void *>(address+0x4fca1),call,sizeof(call));
+        patcher.clearError();
+        KernelPatcher::RouteRequest route(symbol,wrapBootModeCompare,orgBootModeCompare);
+        if(known && patcher.routeMultiple(index,&route,1,address,size))bootModeCaller=address+0x4fca6;
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXBootLinkHookReady",bool(bootModeCaller));
+        patcher.clearError();
+    }
+    if(adlnOutputWiring.panel)processDisplay13Panel(patcher,index,address,size);
     display13FBTCHooksReady=processDisplay13FramebufferTC(patcher,index,address,size);
-    IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13TCHooksReady",display13FBTCHooksReady);
-    // -wex-adlp-edp: Combo-only fixed DP uses the native Combo clock routes
-    // installed by the output stage plus the shared training lease adapter.
-    if(display13PanelDP && (adlnOutputWiring.dp&3) && !(adlnOutputWiring.selected()&0x78)) {
-        display13ComboDPReady=display13FBOutputHooksReady && display13FBSSTHooksReady && display13FBAUXHooksReady &&
-            processDisplay13Training(patcher,index,address,size);
+    processDisplay13Training(patcher,index,address,size);
+    // -wex-adlp-edp: Combo A fixed DP uses the native Combo clock routes from
+    // the output stage plus the shared training lease adapter, independently of
+    // whether USB-C DP-Alt ports are also present in the VBT.
+    if(display13PanelDP && (adlnOutputWiring.dp&1)) {
+        display13ComboDPReady=display13FBOutputHooksReady && display13FBSSTHooksReady &&
+            display13FBAUXHooksReady && display13TrainingReady;
         IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13ComboDPReady",display13ComboDPReady);
     }
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13TCHooksReady",display13FBTCHooksReady);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBOutputHooksReady",display13FBOutputHooksReady);
 	display13FBGTTHooksReady=processDisplay13FramebufferGTT(patcher,index,address,size);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBGTTHooksReady",display13FBGTTHooksReady);
 	display13FBTopologyHooksReady=processDisplay13FramebufferTopology(patcher,index,address,size);
+    display13DSIModeHooksReady=processDisplay13DSIModes(patcher,index,address,size);
+    const bool displayPowerHooks=processDisplay13NativeAttributes(patcher,index,address,size);
+    if(display13PanelDP && display13FBOutputHooksReady) {
+        processDisplay13PanelTrace(patcher,index,address,size);
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelBacklightReady",displayPowerHooks);
+    }
+    dsiNativeWriterHooksReady=displayPowerHooks && (!adlnOutputWiring.dsi || (processDSINativeWriters(patcher,index,address,size) &&
+        processDSINativeTransactions(patcher,index,address,size)));
+    dsiBootProbeReady=processDisplay13DSIBoot(patcher,index,address,size);
+    dsiCacheHooksReady=processDisplay13DSICache(patcher,index,address,size);
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBTopologyHooksReady",display13FBTopologyHooksReady);
  using C=XELP::DisplayContract;const auto installed=display13Available();
  display13FBPowerBackendReady=C{C::Power13,installed}.ready();
@@ -5389,6 +5878,7 @@ bool XE::processDisplay13FramebufferLifecycle(KernelPatcher &patcher,size_t inde
 	const uint8_t removeCall[] {0xE8,0x67,0x02,0x00,0x00};
 	const bool pathKnown=pathFn==address+0x68AAE && !memcmp(reinterpret_cast<void *>(pathFn),pathEntry,sizeof(pathEntry)) &&
 		!memcmp(reinterpret_cast<void *>(address+0x68C38),removeCall,sizeof(removeCall));
+    if(adlnOutputWiring.dsi && !processDSIPathDisposal(patcher,index,address,size))return false;
 	KernelPatcher::RouteRequest pathRoute {pathSymbol,wrapAlderLakeNFreePath,orgAlderLakeNFreePath};
 	const bool pathRouted=disableRouted && pathKnown && patcher.routeMultipleShort(index,&pathRoute,1,address,size);
 	patcher.clearError();
@@ -5838,13 +6328,20 @@ IOReturn XE::wrapDisplay13FBEnableIRQ(IOService *controller) {
 	check[17]=io.read(0xC400C);check[18]=io.read(0xC4004);
 	constexpr uint32_t otherBanks[] {0x44448,0x44468,0x44478,0x44488};
 	for(unsigned i=0;i<4;++i)check[19+i]=io.read(otherBanks[i]+4)&~io.read(otherBanks[i]-4);
-	if(Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring)) {
-		const auto admitted=__atomic_load_n(&c.admittedPipes,__ATOMIC_ACQUIRE);
-		const auto actual=Display13FBIRQ::readActivePipes(io,admitted);
+    if(c.powerLost && !c.quiescing) {
+        c.status=Display13FBIRQ::restoreAfterPowerLoss(io,c.state,c.admittedPipes);
+        if(c.status==Display13FBIRQ::Status::Complete){c.powerLost=false;c.rearmPending=false;}
+        else if(Display13FBIRQ::deferRearm(io,c.state,c.admittedPipes))c.rearmPending=true;
+    } else if(!c.quiescing && !c.state.enabled && Display13FBIRQ::deferRearm(io,c.state,c.admittedPipes)) {
+        c.status=Display13FBIRQ::Status::Topology;c.rearmPending=true;
+    } else if(Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring)) {
+        const auto admitted=__atomic_load_n(&c.admittedPipes,__ATOMIC_ACQUIRE);
+		const auto actual=Display13FBIRQ::readActivePipes(io,admitted,c.state.transcoders);
 		c.status=c.quiescing ? Display13FBIRQ::Status::Power : actual.status;
 		if(c.status==Display13FBIRQ::Status::Complete)c.status=c.state.begun && c.state.enabled ?
-			Display13FBIRQ::extendActivePipes(io,c.state,admitted) : Display13FBIRQ::enable(io,c.state,excluded,adlnSharedGT(controller),actual.active,callbackXE->adlnOutputWiring.selected());
-	} else c.status=c.quiescing ? Display13FBIRQ::Status::Power : Display13FBIRQ::enable(io,c.state,excluded,adlnSharedGT(controller),1,callbackXE->adlnOutputWiring.selected());
+			Display13FBIRQ::extendActivePipes(io,c.state,admitted) : Display13FBIRQ::enable(io,c.state,excluded,adlnSharedGT(controller),actual.active,callbackXE->adlnOutputWiring.hotplug(),callbackXE->adlnOutputWiring.typeC);
+	} else c.status=c.quiescing ? Display13FBIRQ::Status::Power : Display13FBIRQ::enable(io,c.state,excluded,adlnSharedGT(controller),1,callbackXE->adlnOutputWiring.hotplug(),callbackXE->adlnOutputWiring.typeC);
+	if(c.status==Display13FBIRQ::Status::Complete)c.rearmPending=false;
 	adlnIRQCache(controller,io);adlnIRQRecord(record,1);
 	check[23]=static_cast<uint32_t>(c.status);check[24]=c.state.begun;
 	check[25]=c.state.enabled;check[26]=c.state.faulted;check[27]=c.state.active;check[28]=c.state.configured;
@@ -5880,11 +6377,21 @@ void XE::wrapDisplay13FBConfigureVBL(IOService *controller,IOService *fb,OSObjec
 	const bool valid=display13FBAssociations(controller,0x1C20,fb,fb->getMetaClass()->getClassSize(),display13FBExpectedOwner(controller)) &&
 		path->getMetaClass()->getClassSize()>=0x3730;
 	const auto pipe=valid ? Display13FBMemory::field<uint32_t>(path,0x3640) : 3;
-	if(Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring) && (c.quiescing || (pipe<3 && (c.blockedPipes&(1U<<pipe))))) {
+	if(c.quiescing || (pipe<3 && (c.blockedPipes&(1U<<pipe)))) {
 		c.status=Display13FBIRQ::Status::Power;adlnIRQCache(controller,io);
 		if(getLock)IOSimpleLockUnlockEnableInterrupt(c.lock,saved);return;
 	}
 	if(valid && pipe<3 && !(c.blockedPipes&(1U<<pipe))) {
+        if((c.rearmPending || c.powerLost) && enabled && !c.quiescing && !c.state.faulted &&
+           (c.admittedPipes&(1U<<pipe))) {
+            const auto active=Display13FBIRQ::readActivePipes(io,c.admittedPipes,c.state.transcoders);
+            if(active.status==Display13FBIRQ::Status::Complete && (active.active&(1U<<pipe))) {
+                c.status=Display13FBIRQ::restoreAfterPowerLoss(io,c.state,c.admittedPipes);
+                if(c.status==Display13FBIRQ::Status::Complete){c.powerLost=false;c.rearmPending=false;}
+                else {adlnIRQCache(controller,io);if(getLock)IOSimpleLockUnlockEnableInterrupt(c.lock,saved);return;}
+            } else {c.status=active.status;adlnIRQCache(controller,io);if(getLock)IOSimpleLockUnlockEnableInterrupt(c.lock,saved);return;}
+        }
+
 		if(Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring) && enabled && !c.quiescing) {
 			const auto admitted=__atomic_load_n(&c.admittedPipes,__ATOMIC_ACQUIRE);
 			c.status=(admitted&(1U<<pipe)) ? Display13FBIRQ::extendActivePipes(io,c.state,admitted) : Display13FBIRQ::Status::Topology;
@@ -5893,10 +6400,10 @@ void XE::wrapDisplay13FBConfigureVBL(IOService *controller,IOService *fb,OSObjec
 		// Native enablePipe enables PIPECONF before this VBL callback. Re-arm
 		// the full pipe bank only at that real activation boundary after idle HPD.
 		if(!Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring) && enabled && c.state.begun && c.state.enabled && !c.state.active && !c.state.faulted &&
-			Display13FBIRQ::powered(io.read(Display13FBIRQ::Driver),pipe) && (io.read(0x70008+0x1000*pipe)&Display13FBIRQ::Enable)) {
+			Display13FBIRQ::powered(io.read(Display13FBIRQ::Driver),pipe) && Display13Transcoder::running(io,pipe,c.state.transcoders)) {
 			const auto excluded=controller==callbackXE->adlnTopologyController ?
 				Display13FBTopology::excludedHotplug(callbackXE->adlnPlatform,sizeof(callbackXE->adlnPlatform),callbackXE->adlnOutputWiring) : 0;
-			c.status=Display13FBIRQ::enable(io,c.state,excluded,adlnSharedGT(controller),1,callbackXE->adlnOutputWiring.selected());
+			c.status=Display13FBIRQ::enable(io,c.state,excluded,adlnSharedGT(controller),1,callbackXE->adlnOutputWiring.hotplug(),callbackXE->adlnOutputWiring.typeC);
 		}
 		if(!c.state.faulted)c.status=Display13FBIRQ::vblank(io,c.state,pipe,enabled);
 	}
@@ -5954,6 +6461,17 @@ void XE::wrapDisplay13FBProcessDE(IOService *controller,uint32_t *pipe,uint32_t 
 	// Keep all hardware pending untouched for a subsequent permitted handler.
 	if(!c.scopes.permits(reinterpret_cast<uintptr_t>(current_thread())))return;
 	const auto e=Display13FBIRQ::collect(io,c.state);c.status=e.status;
+	// -wex-flip-trace: collect() has just counted pipe A's owned vblank/flip-done bits. Sample only from a powered,
+	// admitted pipe A (collect fails closed otherwise) and only plain MMIO reads: this is interrupt context.
+	if(flipTraceEnabled && !c.state.faulted && (c.state.active&1) && io.readable(FlipTrace::GTStatus)) {
+		const auto vblanks=c.state.vblanks[0],flips=c.state.flips[0];
+		if(vblanks!=flipTraceVblanks) {
+			flipTraceVblanks=vblanks;
+			flipTrace.vblank(io.read(FlipTrace::PlaneSurface),io.read(FlipTrace::PlaneSurfaceLive));
+			flipTrace.gt(io.read(FlipTrace::GTStatus),io.read(FlipTrace::GTPerfLimitReasons));
+		}
+		if(flips!=flipTraceFlips) {flipTraceFlips=flips;flipTrace.flipDone(flipTraceNs(),io.read(FlipTrace::FrameCount));}
+	}
 	*pipe=e.pipe;*aux=e.aux;*hotplug=e.hotplug;
 	if(c.state.faulted) {
 		*reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(controller)+0xD84)=0;
@@ -6165,7 +6683,7 @@ void XE::adlnSysMemOperation(IOService *controller,uint32_t slot,bool release) {
 			bool consumersStopped(unsigned,const Display13FBMemory::Pool &) {
 				if(pipe>=3 || display13FBPower.pipe[pipe].wmProgramming || display13FBPower.pipe[pipe].wmCommitting)return false;
 				Display13FBIRQIO io {display13FBGTT.map->getVirtualAddress()};
-				return Display13FBIRQ::consumersStopped(io,1U<<pipe);
+				return Display13FBIRQ::consumersStopped(io,1U<<pipe,display13FBPower.transcoders);
 			}
 			uint64_t physical(uint64_t offset,uint64_t &span) {
 				IOByteCount length=0;const auto value=buffer->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);span=length;return value;
@@ -6326,6 +6844,13 @@ void XE::wrapDisplay13FBMemoryInit(IOService *controller) {
 		for(uint32_t i=0;valid && i<pool.pages;++i)
 			valid=io.readPTE(0x800000+8*i)==Display13FBGTT::pte(pool.physical,4096*i);
 		g.initialized=valid;
+        // Qualify the entire fixed reservation before the accelerator exists.
+        // Large stolen layouts may leave no aperture for secondary windows;
+        // retain their native-surface path instead of rejecting registration.
+        const auto layout=Display13FBMemory::poolLayout(controller,controller->getMetaClass()->getClassSize(),UINT32_MAX);
+        adlnFixedSysMemEnabled=valid && Display13FBTopology::multiOutputWiring(s->adlnOutputWiring) &&
+            Display13FBMemory::sharedReservation(layout,Display13FBGTT::Aperture,true).valid;
+        IORegistryEntry::getRegistryRoot()->setProperty("N97FixedSysMemEnabled",adlnFixedSysMemEnabled);
 	} else OSSafeReleaseNULL(map);
 	if(!valid) {g.faulted=true;adlnFault(display13FBPower.memoryFaulted,__LINE__);}
 	uint64_t record[] {1,valid,g.reads,g.faulted};
@@ -6377,12 +6902,26 @@ IOReturn XE::adlnSetupAuxiliaryMemory(IOService *controller,bool dsb) {
 IOReturn XE::wrapDisplay13CursorSetup(IOService *controller) {return adlnSetupAuxiliaryMemory(controller,false);}
 IOReturn XE::wrapAlderLakeNDSBSetup(IOService *controller) {return adlnSetupAuxiliaryMemory(controller,true);}
 
+
+
+
+
+
+
+
+
+
+
+
 static uint64_t display13FBState(IOService *fb);
 static uint64_t display13LinkState();
 static void display13PanelLiveState();
 bool XE::processDisplay13FramebufferTopology(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
 	const char *os="__ZN31AppleIntelFramebufferController16getOSInformationEv";
 	const char *state="__ZN14AppleIntelPort14probePortStateEv";
+	const char *hotplug="__ZN31AppleIntelFramebufferController20invokeHotplugHandlerEjN14AppleIntelPort8PortModeE";
+	const char *shortPulse="__ZN31AppleIntelFramebufferController23invokeShortPulseHandlerEjN14AppleIntelPort8PortModeE";
+	const uint8_t hpdEntry[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
 	const uint8_t osEntry[] {0x55,0x48,0x89,0xE5,0x53,0x50,0x48,0x89,0xFB,0x48,0xFF,0x05,0x66,0xC1,0x09,0x00};
 	const uint8_t stateEntry[] {0x55,0x48,0x89,0xE5,0x41,0x56,0x53,0x48,0x83,0xEC,0x10,0x48,0xFF,0x05,0xEE,0x76,0x0B,0x00};
 	const uint8_t slot[] {0x41,0x89,0x9E,0x54,0x05,0x00,0x00};
@@ -6390,7 +6929,12 @@ bool XE::processDisplay13FramebufferTopology(KernelPatcher &patcher,size_t index
 	const uint8_t csrGate[] {0x83,0xBF,0x48,0x0B,0x00,0x00,0x01};
 	const auto osFn=patcher.solveSymbol<mach_vm_address_t>(index,os,address,size);patcher.clearError();
 	const auto stateFn=patcher.solveSymbol<mach_vm_address_t>(index,state,address,size);patcher.clearError();
-	if(!display13FBOutputHooksReady || size<=0x40E40 || osFn!=address+0x40B22 || stateFn!=address+0x1FA10 ||
+	const auto hotplugFn=patcher.solveSymbol<mach_vm_address_t>(index,hotplug,address,size);patcher.clearError();
+	const auto shortFn=patcher.solveSymbol<mach_vm_address_t>(index,shortPulse,address,size);patcher.clearError();
+	if(!display13FBOutputHooksReady || size<=0xA93E0 || osFn!=address+0x40B22 || stateFn!=address+0x1FA10 ||
+		hotplugFn!=address+0x748D4 || shortFn!=address+0x746D4 ||
+		memcmp(reinterpret_cast<void *>(hotplugFn),hpdEntry,sizeof(hpdEntry)) ||
+		memcmp(reinterpret_cast<void *>(shortFn),hpdEntry,sizeof(hpdEntry)) ||
 		memcmp(reinterpret_cast<void *>(osFn),osEntry,sizeof(osEntry)) ||
 		memcmp(reinterpret_cast<void *>(stateFn),stateEntry,sizeof(stateEntry)) ||
 		memcmp(reinterpret_cast<void *>(address+0x1FB4A),slot,sizeof(slot)) ||
@@ -6400,7 +6944,9 @@ bool XE::processDisplay13FramebufferTopology(KernelPatcher &patcher,size_t index
 	// 5/6-byte instruction boundaries do not copy either RIP-relative counter.
 	KernelPatcher::RouteRequest routes[] {
 		{os,wrapAlderLakeNGetOSInformation,orgAlderLakeNGetOSInformation},
-		{state,wrapAlderLakeNPortState,orgAlderLakeNPortState}
+		{state,wrapAlderLakeNPortState,orgAlderLakeNPortState},
+		{hotplug,wrapDisplay13Hotplug,orgDisplay13Hotplug},
+		{shortPulse,wrapDisplay13ShortPulse,orgDisplay13ShortPulse}
 	};
 	const bool ready=patcher.routeMultipleShort(index,routes,arrsize(routes),address,size);
 	patcher.clearError();return ready;
@@ -6409,7 +6955,7 @@ bool XE::processDisplay13FramebufferTopology(KernelPatcher &patcher,size_t index
 bool XE::wrapAlderLakeNGetOSInformation(IOService *controller) {
 	auto s=callbackXE;
 	if(!s->display13FBTopologyHooksReady || !controller || controller->getMetaClass()->getClassSize()<0x1C20 ||
-		!Display13FBTopology::supportedWiring(s->adlnOutputWiring,s->xeProfile.display==XELP::Display::XeLPD,s->display13ComboDP()) || !checkKernelArgument("-disablegfxfirmware"))return false;
+		!Display13FBTopology::supportedWiring(s->adlnOutputWiring,s->xeProfile.display==XELP::Display::XeLPD,checkKernelArgument("-wex-dsi-adopt"),s->display13ComboDP()) || !checkKernelArgument("-disablegfxfirmware"))return false;
 	if(!FunctionCast(wrapAlderLakeNGetOSInformation,s->orgAlderLakeNGetOSInformation)(controller))return false;
 	auto platform=Display13FBMemory::field<void *>(controller,0xD40);
 	if(!Display13FBTopology::apply(s->adlnPlatform,sizeof(s->adlnPlatform),platform,s->adlnOutputWiring))return false;
@@ -6430,9 +6976,54 @@ bool XE::wrapAlderLakeNGetOSInformation(IOService *controller) {
 	uint32_t dcPolicy[] {Display13FBMemory::field<uint32_t>(controller,0xB48),0};
 	memcpy(reinterpret_cast<uint8_t *>(controller)+0xB48,&dcPolicy[1],sizeof(uint32_t));
 	s->adlnTopologyController=controller;
+ s->tglObservationController=controller;
+ display13FBPower.panel={};display13FBPower.panelFaulted=false;resetPanelDepth();
 	controller->setProperty("N97FBConnectorPolicy",copy+0x20,24*Display13FBTopology::Ports);
 	controller->setProperty("N97FBDMCPolicy",dcPolicy,sizeof(dcPolicy));
 	return true;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+bool XE::display13HPDAllowed(void *controller,unsigned ddi) const {
+    return !display13Offline && controller && controller==adlnTopologyController &&
+        ddi<Display13FBTopology::Ports && (adlnOutputWiring.hotplug()&(1U<<ddi)) && display13PortReady(ddi);
+}
+
+void XE::wrapDisplay13Hotplug(void *controller,unsigned ddi,unsigned mode) {
+    auto s=callbackXE;
+    if(s->display13HPDAllowed(controller,ddi))
+        FunctionCast(wrapDisplay13Hotplug,s->orgDisplay13Hotplug)(controller,ddi,mode);
+}
+
+void XE::wrapDisplay13ShortPulse(void *controller,unsigned ddi,unsigned mode) {
+    auto s=callbackXE;
+    if(s->display13HPDAllowed(controller,ddi))
+        FunctionCast(wrapDisplay13ShortPulse,s->orgDisplay13ShortPulse)(controller,ddi,mode);
+}
+
+uint32_t XE::wrapDisplay13ProbeMode(OSObject *port) {
+    auto self=callbackXE;
+    if(!port || port->getMetaClass()->getClassSize()<0x6B0)return 0;
+    auto config=Display13FBMemory::field<uint32_t *>(port,0x548);
+    if(!Display13FBTopology::selected(self->adlnPlatform,config,self->adlnOutputWiring) ||
+       !self->display13PortReady(config[0]))return 0;
+    if(self->adlnOutputWiring.dsi && config[0]==0)
+        return !display13Offline && __atomic_load_n(&self->dsiResourcesReady,__ATOMIC_ACQUIRE) && setDSIPortMode(port,1)==kIOReturnSuccess ? 1U : 0U;
+    return self->xelpProviderProbe ? reinterpret_cast<XELP::ProbePort>(self->xelpProviderProbe)(port) : 0;
 }
 
 uint32_t XE::wrapAlderLakeNPortState(OSObject *port) {
@@ -6447,8 +7038,17 @@ uint32_t XE::wrapAlderLakeNPortState(OSObject *port) {
             IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13OfflineProbe",true);
             return 0;
         }
-        // CPU binding only. TC bits are added when mode/AUX/PLL/GOP become
-        // qualified together; a board description alone is insufficient.
+        if(s->adlnOutputWiring.dsi && config[0]==0) {
+            // DSI has neither HPD nor a DPCD sink. Only an adopted live source
+            // may report connected; never enter the donor's eDP probe branch.
+            const auto state=setDSIPortMode(port,1)==kIOReturnSuccess ? 2U : 0U;
+            *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(port)+0x554)=state;return state;
+        }
+        // The native probe can read HPD and change Mode before returning. Keep
+        // an unready port disconnected without consulting those callbacks.
+        if(!s->display13PortReady(config[0])) {
+            *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(port)+0x554)=0;return 0;
+        }
         if(!s->xelpBindProbe(s->adlnTopologyController)) {
             IORegistryEntry::getRegistryRoot()->setProperty("N97FBSharedProbeBound",false);return 0;
         }
@@ -6485,13 +7085,18 @@ unsigned XE::display13TCTarget(OSObject *port,bool cleanup) {
     return config[0];
 }
 
+
 uint32_t XE::wrapDisplay13TCMode(OSObject *port,uint32_t wanted) {
     auto self=callbackXE;auto &c=display13FBPower;
     auto config=port && port->getMetaClass()->getClassSize()>=0x580 ? Display13FBMemory::field<uint32_t *>(port,0x548) : nullptr;
+    if(self->adlnOutputWiring.dsi && config && config[0]==0)return setDSIPortMode(port,wanted);
     if(config && config[0]<3)return FunctionCast(wrapDisplay13TCMode,self->orgDisplay13TCMode)(port,wanted);
+    if(wanted && (!Display13FBTopology::selected(self->adlnPlatform,config,self->adlnOutputWiring) ||
+        !self->display13PortReady(config[0])))return kIOReturnNotReady;
     if(!c.lock)return kIOReturnNotReady;
     IOLockLock(c.lock);const auto ddi=display13TCTarget(port,wanted==0);
-    if(ddi>=7 || (wanted!=0 && wanted!=4) || c.tcBusy[ddi-3] ||
+    const auto selected=ddi<7 && (self->adlnOutputWiring.typeC&(1U<<ddi))?3U:4U;
+    if(ddi>=7 || (wanted!=0 && wanted!=selected) || c.tcBusy[ddi-3] ||
        (c.tcObject[ddi-3] && c.tcObject[ddi-3]!=port)) {IOLockUnlock(c.lock);return kIOReturnNotReady;}
     const auto tc=ddi-3;auto &mode=c.tcMode[tc];
     if(!c.tcObject[tc]){c.tcObject[tc]=port;port->retain();}
@@ -6523,13 +7128,7 @@ uint32_t XE::wrapDisplay13TCMode(OSObject *port,uint32_t wanted) {
                 port==reinterpret_cast<uintptr_t>(object) && d==tc+3;
         }
         bool quiescent(uintptr_t controller,uintptr_t port,unsigned d) {
-            auto &c=display13FBPower;
-            if(controller!=reinterpret_cast<uintptr_t>(c.controller) || port!=reinterpret_cast<uintptr_t>(object) ||
-               d!=tc+3 || c.tcBusy[tc] || c.bridge.nativeDDIRefs(d) || c.bridge.nativeAUXRefs(d) ||
-               Display13FBMemory::field<uint32_t>(object,0x570) || !Display13FBTCIO::quiescent(d))return false;
-            Display13TC::Port p;Display13TC::Port::resolve(d,p);
-            const auto pll=read(p.pll),aux=read(0x64310+0x100*tc);
-            return pll!=UINT32_MAX && aux!=UINT32_MAX && !(pll&0xc0000000) && !(aux&0x80000000);
+            return modeQuiescent(controller,port,d);
         }
     };
     // Adopt only the validated, protected firmware boot route. Merely finding
@@ -6541,18 +7140,19 @@ uint32_t XE::wrapDisplay13TCMode(OSObject *port,uint32_t wanted) {
         Display13FBTopology::bootDDI(self->adlnOutputWiring,bootIO.read(0x60400),true)==ddi &&
         (bootIO.read(0x70008)&0xc0000000)==0xc0000000 && boot.unchanged(bootIO);
     if(inherited && dpBoot) {
-        const auto source=AlderLakeN::readDisplay(bootIO,true);
+        auto &source=c.displayScratch;AlderLakeN::readDisplay(bootIO,true,source);
         inherited=source.activePipes==1 && AlderLakeN::dpSourceUnchanged(bootIO,source,0,ddi,0,&boot);
     }
-    const auto preparation=framebufferLinkRequirements(port,4).preparation(inherited);
+    const auto preparation=framebufferLinkRequirements(port,selected).preparation(inherited);
     IO io{port,tc,reinterpret_cast<uint32_t (*)(OSObject *,uint32_t)>(self->display13TCBaseMode),preparation};
     const auto owner=reinterpret_cast<uintptr_t>(c.controller),object=reinterpret_cast<uintptr_t>(port);
-    const auto result=wanted?mode.connect(io,owner,object,ddi):mode.disconnect(io,owner,object,ddi);
+    const auto result=wanted?mode.connect(io,owner,object,ddi,wanted):mode.disconnect(io,owner,object,ddi);
     const bool done=result.status==Display13TC::Status::Complete;
     if(!wanted && done){c.tcSignalReady[tc]=false;c.tcDPLink[tc]={};OSSafeReleaseNULL(c.tcObject[tc]);}
-    uint32_t record[]={1,ddi,wanted,uint32_t(result.status),uint32_t(result.phy.status),uint32_t(result.power.status),uint32_t(mode.phase),mode.disconnectPending};
+    uint32_t record[]={2,ddi,wanted,uint32_t(result.status),uint32_t(result.phy.status),uint32_t(result.power.status),uint32_t(mode.phase),mode.disconnectPending,mode.lanes.mask,mode.lanes.pin};
     IOLockUnlock(c.lock);auto root=IORegistryEntry::getRegistryRoot();
     root->setProperty("WEXDisplay13TCMode",record,sizeof(record));
+    char modeKey[40];snprintf(modeKey,sizeof(modeKey),"WEXDisplay13TCMode%u",ddi);root->setProperty(modeKey,record,sizeof(record));
     // Keep the initiating power-domain result; subsequent native getPG errors
     // can only observe the shared fault and cannot reconstruct this boundary.
     if(result.status==Display13TC::Status::NoPower) {
@@ -6566,6 +7166,27 @@ uint32_t XE::wrapDisplay13TCMode(OSObject *port,uint32_t wanted) {
         root->setProperty("WEXDisplay13TCModeFailureState",detail,sizeof(detail));
     }
     return done ? kIOReturnSuccess : kIOReturnNotReady;
+}
+
+void XE::drainDisplay13TCMode(unsigned ddi) {
+    auto &c=display13FBPower;auto self=callbackXE;
+    if(!c.lock || ddi<3 || ddi>6)return;
+    // This continuation runs after native path removal, under its workloop
+    // gate. Never race a new connect while dropping the owner lock for reset.
+    IOLockLock(c.lock);auto port=c.tcObject[ddi-3];
+    const bool gated=c.workLoop && self->adlnWorkLoopInGate &&
+        Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)==c.workLoop &&
+        reinterpret_cast<bool (*)(const IOWorkLoop *)>(self->adlnWorkLoopInGate)(c.workLoop);
+    const bool pending=port && c.tcMode[ddi-3].disconnectPending && !c.tcBusy[ddi-3];
+    uint32_t record[]={1,ddi,pending,gated,c.bridge.nativeDDIRefs(ddi),c.bridge.nativeAUXRefs(ddi),
+        port?Display13FBMemory::field<uint32_t>(port,0x570):0,0,0};
+    if(pending && gated)port->retain();
+    IOLockUnlock(c.lock);
+    if(pending && gated) {
+        record[7]=wrapDisplay13TCMode(port,0);
+        record[8]=Display13FBMemory::field<uint32_t>(port,0x550);port->release();
+    }
+    if(pending)IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13TCDrain",record,sizeof(record));
 }
 
 void XE::wrapDisplay13TCEnableClocks(void *controller,void *raw,void *other,uint32_t *params) {
@@ -6591,7 +7212,9 @@ void XE::wrapDisplay13TCEnableClocks(void *controller,void *raw,void *other,uint
             ok=c.tcSignalReady[tc] && c.tcDPLink[tc].matches(io,p,plan,lanes);
             if(ok)stage=Display13TC::Clock::LinkStage::Complete;
             else {
-                ok=Display13TC::DPSignal::startLink(io,p,plan,lanes,&stage);
+                ok=Display13TC::DPSignal::startLink(io,p,plan,lanes,&stage,
+                    c.tcMode[tc].selectedMode==3?c.tcMode[tc].lanes.pin:0,
+                    c.tcMode[tc].selectedMode==3?c.tcMode[tc].lanes.mask:15);
                 if(ok)c.tcDPLink[tc]={plan.rate,plan.reference,lanes};
             }
         } else {
@@ -6610,6 +7233,7 @@ void XE::wrapDisplay13TCDisableClocks(void *controller,void *raw,void *other) {
     auto self=callbackXE;auto port=static_cast<OSObject *>(raw);auto &c=display13FBPower;
     auto config=port && port->getMetaClass()->getClassSize()>=0x580 ? Display13FBMemory::field<uint32_t *>(port,0x548):nullptr;
     if(config && config[0]<3) {
+        if((self->adlnOutputWiring.links()&(1U<<config[0])) && self->display13ClockOrderReady && !display13StopTranscoder(raw))return;
         bool keep=false;display13PanelTrace(10,config[0],0,display13LinkState());
         if(!comboClockTarget(controller,raw,other) || !comboBeginClock(controller,raw,false,keep)) {
             adlnFault(c.clockFaulted,__LINE__);return;
@@ -6644,7 +7268,8 @@ uint32_t XE::wrapDisplay13TCSignal(void *raw,uint32_t swing,uint32_t emphasis,vo
         Display13FBTCIO io{port,ddi-3};ok=io.owned(ddi) && io.linkHeld() && c.tcSignalReady[ddi-3];
         if(ok && (self->adlnOutputWiring.dp&(1U<<ddi))) {
             Display13TC::Port p;Display13TC::Port::resolve(ddi,p);
-            ok=!drive && Display13TC::DPSignal::program(io,p,Display13FBMemory::field<uint32_t>(port,0x128),swing,emphasis);
+            ok=!drive && Display13TC::DPSignal::program(io,p,Display13FBMemory::field<uint32_t>(port,0x128),swing,emphasis,
+                c.tcMode[ddi-3].selectedMode==3?c.tcMode[ddi-3].lanes.mask:15);
         }
     }
     if(!ok)adlnFault(c.clockFaulted,__LINE__);IOLockUnlock(c.lock);
@@ -6662,27 +7287,31 @@ uint32_t XE::wrapDisplay13DPLightUp(void *controller,void *fb,void *path,const v
 uint32_t XE::wrapDisplay13DPLaneMask(void *port) {
     auto s=callbackXE;auto object=static_cast<OSObject *>(port);
     auto config=object && object->getMetaClass()->getClassSize()>=0x580?Display13FBMemory::field<uint32_t *>(port,0x548):nullptr;
-    if(!config || config[0]>=7 || !(s->adlnOutputWiring.dp&(1U<<config[0])))
+    if(!config || config[0]<3 || config[0]>=7 || !(s->adlnOutputWiring.dp&(1U<<config[0])))
         return FunctionCast(wrapDisplay13DPLaneMask,s->orgDisplay13DPLaneMask)(port);
     auto &c=display13FBPower;if(!c.lock)return 0;IOLockLock(c.lock);
     const auto ddi=display13TCTarget(object);bool ok=false;
-    if(ddi>=3 && ddi<=6){Display13FBTCIO io{object,ddi-3};ok=io.owned(ddi);}
-    IOLockUnlock(c.lock);return ok?15U:0;
+    uint32_t mask=0;
+    if(ddi>=3 && ddi<=6){Display13FBTCIO io{object,ddi-3};ok=io.owned(ddi);
+        mask=c.tcMode[ddi-3].selectedMode==3?c.tcMode[ddi-3].lanes.mask:15U;}
+    IOLockUnlock(c.lock);return ok?mask:0;
 }
 void XE::wrapDisplay13DPPhyGating(void *port,bool gate) {
     auto s=callbackXE;auto object=static_cast<OSObject *>(port);
     auto config=object && object->getMetaClass()->getClassSize()>=0x580?Display13FBMemory::field<uint32_t *>(port,0x548):nullptr;
-    if(!config || config[0]>=7 || !(s->adlnOutputWiring.dp&(1U<<config[0]))) {
+    if(!config || config[0]<3 || config[0]>=7 || !(s->adlnOutputWiring.dp&(1U<<config[0]))) {
         FunctionCast(wrapDisplay13DPPhyGating,s->orgDisplay13DPPhyGating)(port,gate);return;
     }
     auto &c=display13FBPower;if(!c.lock)return;IOLockLock(c.lock);
     const auto ddi=display13TCTarget(object);bool ok=false;
     if(ddi>=3 && ddi<=6) {
         Display13FBTCIO io{object,ddi-3};Display13TC::Port p;Display13TC::Port::resolve(ddi,p);
-        ok=io.owned(ddi) && io.linkHeld();
+        ok=(io.owned(ddi) || (gate && io.retainedOwned(ddi) && io.quiescent(ddi))) && io.linkHeld();
         // Same fixed-DP contract as TGL: Linux leaves DP_MODE bits5:1
         // intact during training. Do not run the donor's clear operation.
         if(ok && gate)for(unsigned group=0;group<2;++group) {
+            const auto &mode=c.tcMode[ddi-3];
+            if(mode.selectedMode==3 && !(mode.lanes.mask&(3U<<(2*group))))continue;
             uint32_t value=0x3e;ok=Display13TC::PHY::access(io,p,0x1000*group+0xa0,0x3e,value,true) && ok;
         }
     }
@@ -6696,8 +7325,10 @@ void XE::wrapDisplay13DPPortWrite(void *port,uint32_t reg,uint32_t value) {
             IOLockLock(c.lock);const auto ddi=display13TCTarget(object);
             if(ddi>=3 && ddi<=6 && (s->adlnOutputWiring.dp&(1U<<ddi)) && reg==0x64000+0x100*ddi && (value&0x80000000)) {
                 Display13FBTCIO io{object,ddi-3};const auto rate=Display13FBMemory::field<uint32_t>(port,0x128);
-                if(io.owned(ddi) && io.linkHeld() && (rate==6 || rate==10 || rate==20 || rate==30))
-                    value=(value&~0xff00U)|(((rate*27+9)/10)<<8);
+                Display13TC::Port p;uint32_t before[2]{},after[2]{};
+                const bool ready=io.owned(ddi) && io.linkHeld() && Display13TC::DPSignal::bufferRate(rate,value) &&
+                    Display13TC::Port::resolve(ddi,p) && Display13TC::DPSignal::prepareBuffer(io,p,before,after);
+                if(ready)value=(value&~0xff00U)|(((rate*27+9)/10)<<8);
                 else {adlnFault(c.clockFaulted,__LINE__);IOLockUnlock(c.lock);return;}
             }
             IOLockUnlock(c.lock);
@@ -6765,8 +7396,154 @@ uint32_t XE::wrapDisplay13TCLightUp(void *controller,void *rawFB,void *rawPath,c
     return result.status;
 }
 
+// Only hwSetMode consumes the stream. The donor also calls this comparator
+// from a query path, which must never transfer ownership or change its input.
+bool XE::wrapBootModeCompare(void *ctl,void *fb,void *path,void *params,const void *timing,void *scaler) {
+    if(reinterpret_cast<uintptr_t>(__builtin_return_address(0))!=callbackXE->bootModeCaller)
+        return FunctionCast(wrapBootModeCompare,callbackXE->orgBootModeCompare)(ctl,fb,path,params,timing,scaler);
+    return selectBootMode(ctl,fb,path,params,timing,scaler);
+}
+
+// hwSetMode copies the proposed MSA to the path cache on a partial modeset
+// without writing it to the transcoder. Both must describe the surviving SST
+// stream. The display lock is held. Only the retained phase accesses hardware.
+bool XE::prepareDisplay13RGBMode(void *ctl,void *fb,void *path,uint32_t *mode,const void *timing,bool retained) {
+    using Display13FBMemory::field;
+    auto &c=display13FBPower;
+    if (!ctl || ctl!=c.controller || !fb || !path || !mode || !timing ||
+        field<uint16_t>(timing,0x88)!=1 || c.bridge.state.suspended || c.bridge.state.faulted)
+        return true;
+    const auto pipe=field<uint32_t>(path,0x3640);
+    if (pipe>=3 || c.pipe[pipe].memoryFramebuffer!=fb || c.pipe[pipe].destroyingPath ||
+        Display13FBMemory::singlePath<void *>(fb)!=path || (retained && field<uint32_t>(path,0x3644)!=2))
+        return true;
+    auto port=display13SSTPort(field<void *>(path,0x3648));
+    if (!port) return true;
+    const auto ddi=field<uint32_t>(port,0x120);
+    Display13Handoff::RGBStreamDepth depth {};
+    if (!Display13Handoff::RGBStreamDepth::requested(mode,ddi,depth)) return true;
+    // On Display13 this field describes port output depth even when the
+    // independent dither enable bit is clear. The donor initializes it as
+    // a Display12 dither target, which need not describe the RGB stream.
+    constexpr unsigned pipeBPC[]={0,1,2,4};
+    const auto outputBPC=pipeBPC[depth.code];
+    if (!retained) {
+        mode[12]=(mode[12]&~0xe0U)|(outputBPC<<5);
+        return true;
+    }
+    // The native caller consumes this plan on either exit, including when
+    // power, the transcoder, the pipe, or the live MSA cannot be read.
+    mode[3]=depth.notification(mode[3]);
+    Display13FBBootIO power{c.map};
+    if (!c.bridge.outputHeld(power,ddi,pipe)) return false;
+    Display13FBSSTIO io{c.map};
+    const auto bank=pipe*0x1000;
+    if (io.read(0x60400+bank)!=mode[1]) return false;
+    const auto pipeMisc=io.read(0x70030+bank);
+    if (pipeMisc==UINT32_MAX || (pipeMisc&0x08000800U) || ((pipeMisc>>5)&7)!=outputBPC) return false;
+    const auto reg=0x60410+bank;
+    const auto msa=io.read(reg);
+    if (msa==UINT32_MAX || (msa&0xc006)) return false;
+    const auto target=depth.notification(msa);
+    if (target!=msa) {
+        io.write(reg,target);
+        if (io.read(reg)!=target) return false;
+    }
+    return true;
+}
+
+bool XE::selectBootMode(void *ctl,void *fb,void *path,void *params,const void *timing,void *scaler) {
+    using namespace Display13Handoff;
+    auto &c=display13FBPower;
+    const auto native=FunctionCast(wrapBootModeCompare,callbackXE->orgBootModeCompare);
+    const auto original=[&] {
+        if (native(ctl,fb,path,params,timing,scaler)) return true;
+        if (!c.lock) return false;
+        IOLockLock(c.lock);
+        const bool ready=prepareDisplay13RGBMode(ctl,fb,path,static_cast<uint32_t *>(params),timing,true);
+        IOLockUnlock(c.lock);
+        return !ready;
+    };
+    if(!c.lock || !params || !timing)return original();
+    IOLockLock(c.lock);
+    prepareDisplay13RGBMode(ctl,fb,path,static_cast<uint32_t *>(params),timing,false);
+    if(ctl!=c.controller || fb!=c.pipe[0].memoryFramebuffer || !path ||
+       c.bridge.bootPath!=reinterpret_cast<uintptr_t>(path)) {
+        IOLockUnlock(c.lock);return original();
+    }
+    auto plane=field<OSObject *>(path,0x32c8);
+    if(c.firmwarePlane.status==Display13FBMemory::Status::Complete &&
+       (!plane || plane->getMetaClass()->getClassSize()<0x1c8 || !samePlane(c.firmwarePlane,plane)))
+        c.firmwarePlane={};
+    auto port=c.firmwareLink;
+    if(!port){IOLockUnlock(c.lock);return original();}
+    const auto ddi=c.bridge.bootPort;
+    const bool panel=c.bootPanel;
+    Display13FBBootIO io{c.map};
+    const auto owned=[&] {
+        if(c.firmwareLink!=port || c.pipe[0].destroyingPath || Display13FBMemory::singlePath<void *>(fb)!=path ||
+           field<void *>(path,0x3648)!=port || !display13SSTPort(port) || !display13AUXReady(port,false) || field<uint32_t>(path,0x3640)!=0 ||
+           field<uint32_t>(path,0x3644)!=2 || !c.bridge.outputHeld(io,ddi,0))return false;
+        if(ddi>=3) {Display13FBTCIO tc{port,ddi-3};return tc.owned(ddi) && tc.linkHeld();}
+        return ddi<2 && c.mainLink[ddi].owner==reinterpret_cast<uintptr_t>(port) &&
+            Display13Power::held(io,c.bridge.state,c.mainLink[ddi].lease.domains);
+    };
+    Stream before{},after{};
+    if(!owned()) {
+        c.firmwareLink=nullptr;
+        IOLockUnlock(c.lock);
+        return true;
+    }
+    const bool source=stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,before);
+    port->retain();
+    IOLockUnlock(c.lock);
+    Receiver sink{},confirmed{};
+    const auto read=[&](uint32_t reg,void *data,uint32_t n){return wrapDisplay13ReadAUX(port,reg,data,n)==0;};
+    uint32_t proposed[0xf0/4];
+    memcpy(proposed,params,sizeof(proposed));
+    const auto wanted=proposed[1];
+    const bool trained=source && receiver(read,before.lanes(),panel,sink);
+    const bool compatible=trained && normalize(before,sink,timing,proposed);
+    // Preserve native forced-update, color/SDP and scaler decisions.
+    const bool partial=compatible && !native(ctl,fb,path,proposed,timing,scaler);
+    const bool stable=partial && receiver(read,before.lanes(),panel,confirmed) &&
+        sink.symbolKHz==confirmed.symbolKHz && sink.enhanced==confirmed.enhanced && sink.alternateReset==confirmed.alternateReset;
+    IOLockLock(c.lock);
+    const bool same=stable && owned() && stream(io,c.displayScratch,ddi,panel,c.clock.refKHz,after) &&
+        !memcmp(&before,&after,sizeof(before));
+    const bool keep=same && prepareDisplay13RGBMode(ctl,fb,path,proposed,timing,true);
+    // normalize preserves the requested transport BPC. On a failed live
+    // write retain the full native plan, with its correct MSA depth.
+    if (same && !keep) static_cast<uint32_t *>(params)[3]=proposed[3];
+    if(keep) {
+        // hwSetMode copies these params into the path cache in BOTH partial
+        // branches. setupClocks recomputes the plan for the next mode.
+        memcpy(params,proposed,sizeof(proposed));
+        const uint64_t clock=uint64_t(sink.symbolKHz)*1000;
+        memcpy(static_cast<uint8_t *>(fb)+0x4358,&clock,sizeof(clock));
+    } else if(c.firmwareLink==port) {
+        c.firmwareLink=nullptr;
+    }
+    IOLockUnlock(c.lock);port->release();
+    uint32_t record[]={1,ddi,source,trained,compatible,partial,keep,before.symbolKHz,
+        sink.symbolKHz,before.lanes(),((wanted>>1)&7)+1};
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXBootLinkDecision",record,sizeof(record));
+    return !keep;
+}
+
 uint32_t XE::wrapDisplay13TCSetMode(void *controller,void *fb,const void *timing) {
     auto self=callbackXE;
+    // The GOP-preserving surface adapter must replace this refusal before
+    // startup admission can open. The original sends a begin notification and
+    // writes ordinary clock/timing state before reaching LightUpEDP.
+    if(self->adlnOutputWiring.dsi) {
+        auto service=static_cast<IOService *>(fb);
+        const auto path=service && service->getMetaClass()->getClassSize()>=0x4B90 ?
+            Display13FBMemory::singlePath<OSObject *>(service) : nullptr;
+        if(dsiLifecycleTarget(service,path))return kIOReturnNotReady;
+    }
+    if(!self->display13FBTCHooksReady)
+        return FunctionCast(wrapDisplay13TCSetMode,self->orgDisplay13TCSetMode)(controller,fb,timing);
     return Display13TC::finishMode(
         [&](){return FunctionCast(wrapDisplay13TCSetMode,self->orgDisplay13TCSetMode)(controller,fb,timing);},
         [&](){reinterpret_cast<void (*)(void *,void *,uint32_t)>(self->display13TCNotify)(controller,fb,1);});
@@ -6777,12 +7554,17 @@ bool XE::processDisplay13FramebufferTC(KernelPatcher &patcher,size_t index,mach_
     // Do not alter the successful Combo machines' native mode-return behavior.
     if(!(adlnOutputWiring.selected()&0x78) || !display13FBOutputHooksReady || !display13FBSSTHooksReady ||
        !display13FBABIReady || size<=0x6e000)return false;
-    for(const auto &e:entries) {
+    for(unsigned i=0;i<arrsize(entries);++i) {
+        // The shared output adapter has already validated and routed these.
+        if(i==Clocks || i==DisableClocks)continue;
+        const auto &e=entries[i];
         const auto f=patcher.solveSymbol<mach_vm_address_t>(index,e.symbol,address,size);patcher.clearError();
         if(f!=address+e.offset || memcmp(reinterpret_cast<void *>(f),e.prefix,sizeof(e.prefix)))return false;
     }
     struct Span {uint32_t offset;const uint8_t *bytes;size_t size;};
     const Span spans[]={
+        {baseModeBranchOffset,baseModeBranch,sizeof(baseModeBranch)},
+        {baseModeStoreOffset,baseModeStore,sizeof(baseModeStore)},
         {bootPortInitOffset,bootPortInit,sizeof(bootPortInit)},
         {bootPowerCallOffset,bootPowerCall,sizeof(bootPowerCall)},
         {bootSetupCallOffset,bootSetupCall,sizeof(bootSetupCall)},
@@ -6806,8 +7588,6 @@ bool XE::processDisplay13FramebufferTC(KernelPatcher &patcher,size_t index,mach_
     display13DPImage=address;
     KernelPatcher::RouteRequest routes[]={
         {entries[Mode].symbol,wrapDisplay13TCMode,orgDisplay13TCMode},
-        {entries[Clocks].symbol,wrapDisplay13TCEnableClocks,orgDisplay13TCEnableClocks},
-        {entries[DisableClocks].symbol,wrapDisplay13TCDisableClocks,orgDisplay13TCDisableClocks},
         {entries[LightUp].symbol,wrapDisplay13TCLightUp,orgDisplay13TCLightUp},
         {entries[SetMode].symbol,wrapDisplay13TCSetMode,orgDisplay13TCSetMode},
         {entries[DPLightUp].symbol,wrapDisplay13DPLightUp,orgDisplay13DPLightUp},
@@ -6829,9 +7609,18 @@ bool XE::processDisplay13FramebufferTC(KernelPatcher &patcher,size_t index,mach_
         patcher.applyLookupPatch(&patch,reinterpret_cast<uint8_t *>(address+change.offset),change.size+1);
         const bool applied=patcher.getError()==KernelPatcher::Error::NoError &&
             !memcmp(reinterpret_cast<void *>(address+change.offset),change.after,change.size);
-        patcher.clearError();if(!applied)return false;
+        patcher.clearError();
+        if(!applied) {
+            // A partial change to the common hwSetMode return path affects
+            // Combo too. Start only with a proven native or fully patched path.
+            display13SharedModePatchFaulted=
+                memcmp(reinterpret_cast<void *>(address+innerBeforeOffset),innerBefore,sizeof(innerBefore)) ||
+                memcmp(reinterpret_cast<void *>(address+outerBeforeOffset),outerBefore,sizeof(outerBefore));
+            return false;
+        }
     }
-    display13FBDPHooksReady=true;display13FBPower.tcSupported=true;return processDisplay13Training(patcher,index,address,size);
+    display13FBPower.tcSupported=true;
+    return true;
 }
 
 bool XE::processDisplay13FramebufferOutput(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
@@ -6921,23 +7710,23 @@ bool XE::processDisplay13FramebufferOutput(KernelPatcher &patcher,size_t index,m
     const bool ready=patcher.routeMultipleShort(index,routes,arrsize(routes),address,size);patcher.clearError();
     IORegistryEntry::getRegistryRoot()->setProperty("N97FBGMBusObservationReady",ready);
     bool comboReady=true;
-    if(ready && !(adlnOutputWiring.selected()&0x78)) {
-        const char *off="__ZN31AppleIntelFramebufferController13disableClocksEP14AppleIntelPortS1_";
-        const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,off,address,size);patcher.clearError();
-        const uint8_t onPrefix[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53};
-        const uint8_t offPrefix[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x49,0x89,0xd7};
-        comboReady=fn==address+0x6DAE6 && !memcmp(reinterpret_cast<void *>(clocks),onPrefix,sizeof(onPrefix)) &&
-            !memcmp(reinterpret_cast<void *>(fn),offPrefix,sizeof(offPrefix));
+    if(ready) {
+        // Both Combo and TC use these entries. Keep Combo's clock ownership
+        // protection installed even if the optional TC-specific routes fail.
+        using namespace Display13TC::Native;
+        const auto &on=entries[Clocks],&off=entries[DisableClocks];
+        const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,off.symbol,address,size);patcher.clearError();
+        comboReady=fn==address+off.offset && !memcmp(reinterpret_cast<void *>(clocks),on.prefix,sizeof(on.prefix)) &&
+            !memcmp(reinterpret_cast<void *>(fn),off.prefix,sizeof(off.prefix));
         KernelPatcher::RouteRequest clocksRoutes[]={
-            {"__ZN31AppleIntelFramebufferController12enableClocksEP14AppleIntelPortS1_P11ClockParams",wrapDisplay13TCEnableClocks,orgDisplay13TCEnableClocks},
-            {off,wrapDisplay13TCDisableClocks,orgDisplay13TCDisableClocks}
+            {on.symbol,wrapDisplay13TCEnableClocks,orgDisplay13TCEnableClocks},
+            {off.symbol,wrapDisplay13TCDisableClocks,orgDisplay13TCDisableClocks}
         };
         comboReady=comboReady && patcher.routeMultipleShort(index,clocksRoutes,arrsize(clocksRoutes),address,size);patcher.clearError();
     }
     const bool complete=ready && comboReady && processDisplay13FramebufferColor(patcher,index,address,size) &&
         processDisplay13FramebufferSST(patcher,index,address,size) && processDisplay13FramebufferAUX(patcher,index,address,size);
     adlnComboPLLFractionCaller=complete ? address+0x6D973 : 0;
-    if(complete && display13PanelDP)processDisplay13PanelTrace(patcher,index,address,size);
     return complete;
 }
 
@@ -6968,7 +7757,7 @@ bool XE::processDisplay13FramebufferAUX(KernelPatcher &patcher,size_t index,mach
 
 // Caller holds the display owner lock. Probe may run before setPortMode,
 // hence mode0 is allowed; a DDI/main-link lease is deliberately not required.
-bool XE::display13AUXReady(void *port,bool command) {
+bool XE::display13AUXReady(void *port,bool command,bool retained) {
  auto s=callbackXE;auto &c=display13FBPower;auto object=static_cast<OSObject *>(port);
  if(!s->display13FramebufferRequested || s->xeProfile.display!=XELP::Display::XeLPD || !s->display13FBAUXHooksReady ||
     !object || object->getMetaClass()->getClassSize()<0x5AC || !c.controller ||
@@ -6982,6 +7771,7 @@ bool XE::display13AUXReady(void *port,bool command) {
     !Display13FBMemory::field<void *>(c.controller,0xC30))return false;
  auto p=static_cast<uint8_t *>(port);auto config=Display13FBMemory::field<uint32_t *>(p,0x548);
  if(!Display13FBTopology::selected(s->adlnPlatform,config,s->adlnOutputWiring) || config[0]>=7 || config[0]==2 ||
+    (s->adlnOutputWiring.dsi & (1U<<config[0])) ||
     Display13FBMemory::field<uint32_t>(p,0x120)!=config[0] ||
     (config[0]<3 && Display13FBMemory::field<uint32_t>(p,0x550)>1) ||
     Display13FBMemory::field<void *>(p,0x578)!=c.access ||
@@ -6989,8 +7779,11 @@ bool XE::display13AUXReady(void *port,bool command) {
     Display13FBMemory::field<void *>(c.power,0x78)!=c.access)return false;
  if(config[0]>=3) {
   Display13FBTCIO tc{object,config[0]-3};
-  if(!(s->adlnOutputWiring.dp&(1U<<config[0])) || !tc.owned(config[0]))return false;
+  if(!(s->adlnOutputWiring.dp&(1U<<config[0])) ||
+     !(retained && !command ? tc.retainedOwned(config[0]) : tc.owned(config[0])))return false;
  }
+ // DSI is a selected display path but has no AUX transport. Reject it above
+ // before any native public operation can acquire an AUX power reference.
  // Exact c004 HAL uses CTL + five DATA offsets from the port object.
  const auto ctl=0x64010+0x100*config[0];
  for(unsigned n=0;n<6;++n)if(Display13FBMemory::field<uint32_t>(p,0x594+4*n)!=ctl+4*n)return false;
@@ -7112,7 +7905,7 @@ uint32_t XE::wrapPanelConnectionChanged(IOService *fb) {
 }
 uint32_t XE::wrapPanelGetOnlineInfo(IOService *fb,void *path,uint8_t *online,uint8_t *info) {
  display13PanelTrace(22,display13FBState(fb),display13LinkState());
- const auto r=FunctionCast(wrapPanelGetOnlineInfo,callbackXE->orgPanelGetOnlineInfo)(fb,path,online,info);
+ const auto r=FunctionCast(wrapPanelGetOnlineInfo,callbackXE->orgDSIMode[7])(fb,path,online,info);
  uint64_t port=0;
  if(path && static_cast<OSObject *>(path)->getMetaClass()->getClassSize()>=0x3730) {
   auto p=Display13FBMemory::field<uint8_t *>(path,0x3648);
@@ -7150,7 +7943,7 @@ uint32_t XE::wrapPanelConnectionProbe(IOService *fb) {
 // CoreDisplay then cannot describe the mode and leaves the panel offline.
 // Select the EDID mode whose active size matches the live transcoder.
 uint32_t XE::wrapPanelCurrentMode(IOService *fb,int *mode,int *depth) {
- const auto r=FunctionCast(wrapPanelCurrentMode,callbackXE->orgPanelCurrentMode)(fb,mode,depth);
+ const auto r=FunctionCast(wrapPanelCurrentMode,callbackXE->orgDSIMode[6])(fb,mode,depth);
  if(r || !fb || fb->getMetaClass()->getClassSize()<0x4B90 || Display13FBMemory::field<int32_t>(fb,0x4250)!=-5 ||
     Display13FBMemory::field<uint32_t>(fb,0x1DC)!=0 || !Display13FBMemory::field<uint8_t>(fb,0x1E0))return r;
  auto &c=display13FBPower;if(!c.map || !c.map->getVirtualAddress())return r;
@@ -7254,7 +8047,7 @@ static void display13BuildNativeTiming() {
  put16(0x88,1);put16(0x8A,2);put16(0x8C,1);put16(0x8E,1); // RGB444, 8 bpc, sRGB, full
 }
 uint32_t XE::wrapPanelValidateMode(IOService *fb,int mode,const void **desc,const void **timing) {
- const auto r=FunctionCast(wrapPanelValidateMode,callbackXE->orgPanelValidateMode)(fb,mode,desc,timing);
+ const auto r=FunctionCast(wrapPanelValidateMode,callbackXE->orgDSIMode[1])(fb,mode,desc,timing);
  if(!r || mode!=int(0x80001000) || !fb || fb->getMetaClass()->getClassSize()<0x4B90 ||
     Display13FBMemory::field<uint32_t>(fb,0x1DC)!=0 || !Display13FBMemory::field<uint8_t>(fb,0x1E0))return r;
  auto list=OSDynamicCast(OSArray,Display13FBMemory::field<OSObject *>(fb,0x4260));
@@ -7317,25 +8110,21 @@ uint32_t XE::wrapPanelSetAttr(IOService *fb,int connection,uint32_t attribute,ui
   const auto r=display13PanelSetBrightness(fb,s->panelBrightness);
   return r ? r : kIOReturnSuccess;
  }
- return FunctionCast(wrapPanelSetAttr,s->orgPanelSetAttr)(fb,connection,attribute,value);
+ return FunctionCast(wrapDSISetConnectionAttribute,s->orgDSIAttributes[1])(fb,connection,attribute,value);
 }
 bool XE::processDisplay13PanelTrace(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ // validateDisplayMode, getCurrentDisplayMode, getOnlineInfo and
+ // setAttributeForConnection are already routed by Display13 DSI/attribute
+ // setup and delegate here when display13PanelDP is active. Route only the
+ // remaining four donor entries so every prologue stays single-routed.
  const char *changed="__ZN21AppleIntelFramebuffer17connectionChangedEv";
- const char *online="__ZN21AppleIntelFramebuffer13getOnlineInfoEP21AppleIntelDisplayPathPhS2_";
  const uint8_t changedEntry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48,0x81,0xec,0xa0,0,0,0};
- const uint8_t onlineEntry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0x98,0,0,0};
  const auto c=patcher.solveSymbol<mach_vm_address_t>(index,changed,address,size);patcher.clearError();
- const auto o=patcher.solveSymbol<mach_vm_address_t>(index,online,address,size);patcher.clearError();
- if(c!=address+0x2E0E6 || o!=address+0x2E232 || memcmp(reinterpret_cast<void *>(c),changedEntry,sizeof(changedEntry)) ||
-    memcmp(reinterpret_cast<void *>(o),onlineEntry,sizeof(onlineEntry)))return false;
+ if(c!=address+0x2E0E6 || memcmp(reinterpret_cast<void *>(c),changedEntry,sizeof(changedEntry)))return false;
  const char *probe="__ZN21AppleIntelFramebuffer15connectionProbeEv";
  const uint8_t probeEntry[]={0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x48,0x83,0xec,0x10};
  const auto p=patcher.solveSymbol<mach_vm_address_t>(index,probe,address,size);patcher.clearError();
  if(p!=address+0x2DDF0 || memcmp(reinterpret_cast<void *>(p),probeEntry,sizeof(probeEntry)))return false;
- const char *current="__ZN21AppleIntelFramebuffer21getCurrentDisplayModeEPiS0_";
- const uint8_t currentEntry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0xa8,0,0,0};
- const auto m=patcher.solveSymbol<mach_vm_address_t>(index,current,address,size);patcher.clearError();
- if(m!=address+0x32A88 || memcmp(reinterpret_cast<void *>(m),currentEntry,sizeof(currentEntry)))return false;
  const char *timingSym="__ZN21AppleIntelFramebuffer18setupDisplayTimingEPK29IODetailedTimingInformationV2PS0_";
  const uint8_t timingEntry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48,0x81,0xec,0xb0,0,0,0};
  const auto t=patcher.solveSymbol<mach_vm_address_t>(index,timingSym,address,size);patcher.clearError();
@@ -7344,17 +8133,14 @@ bool XE::processDisplay13PanelTrace(KernelPatcher &patcher,size_t index,mach_vm_
  const uint8_t irqEntry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x38};
  const auto q=patcher.solveSymbol<mach_vm_address_t>(index,irqSym,address,size);patcher.clearError();
  if(q!=address+0x7229A || memcmp(reinterpret_cast<void *>(q),irqEntry,sizeof(irqEntry)))return false;
- const char *validSym="__ZN21AppleIntelFramebuffer19validateDisplayModeEiPPKNS_15ModeDescriptionEPPK29IODetailedTimingInformationV2";
- const uint8_t validEntry[]={0x55,0x48,0x89,0xe5,0x41,0x56,0x53};
- const auto v=patcher.solveSymbol<mach_vm_address_t>(index,validSym,address,size);patcher.clearError();
  const auto pm=patcher.solveSymbol<mach_vm_address_t>(index,"__ZL14programmedMode",address,size);patcher.clearError();
- if(v!=address+0x30DE2 || pm!=address+0x98670 || memcmp(reinterpret_cast<void *>(v),validEntry,sizeof(validEntry)))return false;
+ if(pm!=address+0x98670)return false;
  panelProgrammedMode=pm;
  KernelPatcher::RouteRequest routes[]={{changed,wrapPanelConnectionChanged,orgPanelConnectionChanged},
-  {online,wrapPanelGetOnlineInfo,orgPanelGetOnlineInfo},{probe,wrapPanelConnectionProbe,orgPanelConnectionProbe},
-  {current,wrapPanelCurrentMode,orgPanelCurrentMode},{timingSym,wrapPanelSetupTiming,orgPanelSetupTiming},
-  {irqSym,wrapPanelInterruptState,orgPanelInterruptState},{validSym,wrapPanelValidateMode,orgPanelValidateMode}};
- const bool ok=patcher.routeMultipleShort(index,routes,arrsize(routes),address,size);patcher.clearError();
+  {probe,wrapPanelConnectionProbe,orgPanelConnectionProbe},
+  {timingSym,wrapPanelSetupTiming,orgPanelSetupTiming},
+  {irqSym,wrapPanelInterruptState,orgPanelInterruptState}};
+ const bool ok=display13DSIModeHooksReady && patcher.routeMultipleShort(index,routes,arrsize(routes),address,size);patcher.clearError();
  IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelTraceReady",ok);
  display13OrgInterruptState=ok ? orgPanelInterruptState : 0;
  // IntelFBClientControl::doAttribute forwards AGDC's per-FB online request to
@@ -7372,15 +8158,6 @@ bool XE::processDisplay13PanelTrace(KernelPatcher &patcher,size_t index,mach_vm_
   patcher.clearError();
  }
  IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelAGDCOnlineIgnored",agdc);
- const char *setAttrSym="__ZN21AppleIntelFramebuffer25setAttributeForConnectionEijm";
- const uint8_t setAttrEntry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x18};
- const auto sa=patcher.solveSymbol<mach_vm_address_t>(index,setAttrSym,address,size);patcher.clearError();
- bool backlight=false;
- if(sa==address+0x352D4 && !memcmp(reinterpret_cast<void *>(sa),setAttrEntry,sizeof(setAttrEntry))) {
-  KernelPatcher::RouteRequest setRoute[]={{setAttrSym,wrapPanelSetAttr,orgPanelSetAttr}};
-  backlight=patcher.routeMultipleShort(index,setRoute,arrsize(setRoute),address,size);patcher.clearError();
- }
- IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelBacklightReady",backlight);
  return ok;
 }
 
@@ -7415,23 +8192,6 @@ uint32_t XE::wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_
  }
  return r ? r : complete ? 0 : kIOReturnNotReady;
 }
-// -wex-adlp-edp: eDP 1.4 rate-table sinks select the link rate through
-// LINK_RATE_SET (0x115); firmware leaves it set, so a LINK_BW_SET-only
-// retrain leaves source and sink at different rates. Like Linux, write
-// LINK_BW_SET=0 and the matching LINK_RATE_SET index from the sink table.
-static int display13PanelRateIndex(void *port,uint8_t code,uint32_t (*read)(void *,uint32_t,void *,uint32_t)) {
- static uint16_t table[8];static bool loaded;
- if(!loaded) {
-  uint8_t raw[16] {};
-  if(read(port,0x010,raw,sizeof(raw)))return -1;
-  for(unsigned i=0;i<8;++i)table[i]=uint16_t(raw[2*i]|(raw[2*i+1]<<8));
-  loaded=true;
- }
- // DPCD rate-table units are 200 kHz; LINK_BW_SET codes are 0.27 Gbps.
- const uint32_t wanted=uint32_t(code)*1350;
- for(unsigned i=0;i<8 && table[i];++i)if(table[i]==wanted)return int(i);
- return -1;
-}
 uint32_t XE::wrapDisplay13WriteAUX(void *port,uint32_t address,void *data,uint32_t length) {
  auto &c=display13FBPower;if(!c.lock)return kIOReturnNotReady;
  IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);IOLockUnlock(c.lock);
@@ -7439,9 +8199,25 @@ uint32_t XE::wrapDisplay13WriteAUX(void *port,uint32_t address,void *data,uint32
  auto s=callbackXE;
  if(s->display13PanelDP && data && length && length<=16 && address<=0x100 && address+length>0x100 &&
     Display13FBMemory::field<uint32_t>(port,0x120)==0) {
+  // -wex-adlp-edp: eDP 1.4 rate-table sinks select the link rate through
+  // LINK_RATE_SET (0x115); firmware leaves it set, so a LINK_BW_SET-only
+  // retrain leaves source and sink at different rates. Like Linux, write
+  // LINK_BW_SET=0 and the matching LINK_RATE_SET index from the sink table.
+  const auto rateIndex=[&](uint8_t code) -> int {
+   static uint16_t table[8];static bool loaded;
+   if(!loaded) {
+    uint8_t raw[16] {};
+    if(FunctionCast(wrapDisplay13ReadAUX,s->orgDisplay13ReadAUX)(port,0x010,raw,sizeof(raw)))return -1;
+    for(unsigned i=0;i<8;++i)table[i]=uint16_t(raw[2*i]|(raw[2*i+1]<<8));
+    loaded=true;
+   }
+   // DPCD rate-table units are 200 kHz; LINK_BW_SET codes are 0.27 Gbps.
+   const uint32_t wanted=uint32_t(code)*1350;
+   for(unsigned i=0;i<8 && table[i];++i)if(table[i]==wanted)return int(i);
+   return -1;
+  };
   const auto code=static_cast<const uint8_t *>(data)[0x100-address];
-  const auto index=code==0x06||code==0x0A||code==0x14||code==0x1E ?
-   display13PanelRateIndex(port,code,reinterpret_cast<uint32_t (*)(void *,uint32_t,void *,uint32_t)>(s->orgDisplay13ReadAUX)) : -1;
+  const auto index=code==0x06||code==0x0A||code==0x14||code==0x1E ? rateIndex(code) : -1;
   if(index>=0) {
    uint8_t copy[16];memcpy(copy,data,length);copy[0x100-address]=0;
    auto r=FunctionCast(wrapDisplay13WriteAUX,s->orgDisplay13WriteAUX)(port,address,copy,length);
@@ -7472,8 +8248,11 @@ uint32_t XE::wrapDisplay13RunAUX(void *port,uint32_t command,uint32_t *packet,ui
  const auto r=FunctionCast(wrapDisplay13RunAUX,callbackXE->orgDisplay13RunAUX)(port,command,packet,length,flag);
  if(r && callbackXE->display13PanelDP)display13AUXFailRecord(port,r,command);
  IOLockLock(c.lock);Display13FBPowerIO io {c.map};const bool held=c.bridge.endAUXCommand(io,ddi);
- const bool complete=display13AUXReady(port,false) && held;
- if(!complete)adlnFault(c.bridge.state.faulted,__LINE__);
+ // HPD/assignment can disappear while the donor waits for the AUX reply.
+ // Reject that reply, but only lost identity/power/leases poison the owner.
+ const bool protectedCompletion=held && display13AUXReady(port,false,true);
+ const bool complete=protectedCompletion && display13AUXReady(port,false);
+ if(!protectedCompletion)adlnFault(c.bridge.state.faulted,__LINE__);
  IOLockUnlock(c.lock);return r ? r : complete ? 0 : kIOReturnNotReady;
 }
 
@@ -7513,9 +8292,9 @@ bool XE::processFramebufferTraining(KernelPatcher &patcher,size_t index,mach_vm_
 }
 
 bool XE::processDisplay13Training(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
- if(!adlnOutputWiring.dp)return true;
+ if(!adlnOutputWiring.links())return true;
  using namespace FramebufferTrainingNative;
- if(!framebufferTrainingHooksReady || (!display13FBDPHooksReady && (adlnOutputWiring.dp&0x78)) || !display13FBSSTHooksReady ||
+ if(!framebufferTrainingHooksReady || !display13FBSSTHooksReady ||
     !display13FBPowerReferencesReady || !orgDisplay13GMBusWrite)return false;
  const auto &e=entries[PortTrain];
  const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,e.symbol,address,size);patcher.clearError();
@@ -7523,7 +8302,8 @@ bool XE::processDisplay13Training(KernelPatcher &patcher,size_t index,mach_vm_ad
  KernelPatcher::RouteRequest route(e.symbol,wrapDisplay13PortTraining,orgDisplay13PortTraining);
  const bool routed=patcher.routeMultipleShort(index,&route,1,address,size);patcher.clearError();
  if(!routed)return false;
- trainingLeaseDP13Mask=adlnOutputWiring.dp;
+ trainingLeaseDP13Mask=adlnOutputWiring.links();
+ display13DPImage=address;
  trainingLeaseValidate=display13LeaseValidate;trainingLeasePower=display13LeasePower;trainingLeaseStop=display13LeaseStop;
  tglDisablePort=reinterpret_cast<mach_vm_address_t>(wrapDisplay13DisablePort);
  tglDisableClocks=reinterpret_cast<mach_vm_address_t>(wrapDisplay13TCDisableClocks);
@@ -7557,12 +8337,8 @@ bool XE::display13LeaseStop(void *controller,void *port) {
   if(p) {
    const auto ddi=Display13FBMemory::field<uint32_t>(p,0x120);Display13TC::Port phy;
    if(ddi<2) {
-    // Combo DP: buffer stopped and DPCLKA_CFGCR0 DDI clock gated (bit 10+ddi),
-    // with no native DDI reference left by an aborted enable.
-    Display13FBSSTIO io{c.map};
-    const auto buffer=io.read(0x64000+0x100*ddi),mux=io.read(0x164280);
-    ok=buffer!=UINT32_MAX && mux!=UINT32_MAX && !(buffer&0x80000000U) &&
-     (mux&(1U<<(10+ddi))) && !c.bridge.nativeDDIRefs(ddi);
+    Display13FBPowerIO io{c.map};const auto mux=io.read(0x164280);
+    ok=mux!=UINT32_MAX && (mux&(1U<<(10+ddi))) && !c.bridge.nativeDDIRefs(ddi) && !c.mainLink[ddi].owner;
    } else if(Display13TC::Port::resolve(ddi,phy)) {
     Display13FBTCIO io{static_cast<OSObject *>(port),ddi-3};
     if(io.powerHeld()) {
@@ -7598,6 +8374,71 @@ bool XE::display13TrainingPath(void *path,uint32_t &ddi,uint32_t &pipe) {
  }
  IORecursiveLockUnlock(s->tglPathPoolLock);return found;
 }
+bool XE::display13BootPanelDSCOff(void *port,unsigned ddi) {
+ auto s=callbackXE;auto &c=display13FBPower;
+ // The native modeset owns the path across disableDisplay and LightUpEDP.
+ // At this point PPS and clocks have been enabled, but training has not started.
+ auto path=s->orgTGLPathLookup ?
+  reinterpret_cast<OSObject *(*)(void *)>(s->orgTGLPathLookup)(port) : nullptr;
+ if(!path || path->getMetaClass()->getClassSize()<0x3730)return false;
+ using Display13FBMemory::field;
+ const auto pipe=field<uint32_t>(path,0x3640);
+ if(pipe>=3)return false;
+ enum class SourceState { Busy, Stopped, RetainedCMTG };
+ const auto sourceState=[&] {
+  Display13FBPowerIO power{c.map};
+  if(!c.bootPanelDSCCheckPending || ddi!=c.bridge.bootPort || !display13SSTPort(port) ||
+     !display13AUXReady(port,false) || field<void *>(path,0x3648)!=port ||
+     field<uint32_t>(path,0x3640)!=pipe || !c.bridge.outputHeld(power,ddi,pipe))return SourceState::Busy;
+  Display13FBSSTIO io{c.map};
+  const auto bank=0x1000*pipe,dss=0x78000+0x200*pipe;
+  if((io.read(0x70008+bank)&0xc0000000U) || (io.read(0x60400+bank)&0x80000000U) ||
+     (io.read(0x60540+bank)&0x80000000U) || (io.read(0x64000+0x100*ddi)&0x80000000U) ||
+     (io.read(dss)&0xf0300000U) || (io.read(dss+4)&0x80008000U))return SourceState::Busy;
+  const auto ctl2=io.read(0x60404+bank),cmtg=io.read(0x6fa88);
+  if(!ctl2 && !(cmtg&0x80000000U))return SourceState::Stopped;
+  if(!ddi && !pipe && c.bootPanelCMTGSecondary && AlderLakeN::cmtgSecondaryA(ctl2,cmtg))
+   return SourceState::RetainedCMTG;
+  return SourceState::Busy;
+ };
+ IOLockLock(c.lock);const auto source=sourceState();IOLockUnlock(c.lock);
+ const bool ready=source==SourceState::Stopped;
+ bool complete=false;
+ if(source!=SourceState::Busy) {
+  // An identified non-DSC panel needs no sink write. Retained CMTG alone
+  // never authorizes a write to a DSC receiver.
+  uint8_t revision=0,cap=0,enable=0;
+  const bool identified=!wrapDisplay13ReadAUX(port,0,&revision,1) && revision>=0x10 && revision!=0xff;
+  const bool known=identified && (revision<0x14 || !wrapDisplay13ReadAUX(port,0x60,&cap,1));
+  if(known && !(cap&1))complete=true; // Optional register: no read/write on a non-DSC sink.
+  else if(known && ready) {
+   // Native disableDSCEngine can skip the sink or ignore a failed write.
+   // Preserve other DSC_ENABLE bits if the register is now readable.
+   if(!wrapDisplay13ReadAUX(port,0x160,&enable,1)) {
+    complete=!(enable&1);
+    if(!complete) {
+     enable&=~1U;
+     complete=!wrapDisplay13WriteAUX(port,0x160,&enable,1);
+    }
+   } else {
+    // A directly wired panel has no downstream DSC passthrough to preserve.
+    // With no readback, require the AUX write ACK, as native would on stop.
+    uint8_t downstream=0;
+    enable=0;
+    complete=!wrapDisplay13ReadAUX(port,0x005,&downstream,1) && !(downstream&1) &&
+     !wrapDisplay13WriteAUX(port,0x160,&enable,1);
+   }
+  }
+ }
+ IOLockLock(c.lock);
+ complete=complete && sourceState()==source;
+ if(complete)c.bootPanelDSCCheckPending=false;
+ IOLockUnlock(c.lock);
+ uint32_t record[]={1,ddi,pipe,ready,complete};
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13BootPanelDSCOff",record,sizeof(record));
+ return complete;
+}
+
 uint32_t XE::wrapDisplay13PortTraining(void *port,void *request) {
  auto s=callbackXE;auto &c=display13FBPower;
  if(!s->display13FramingReady || display13HDMIPort(port))
@@ -7605,8 +8446,11 @@ uint32_t XE::wrapDisplay13PortTraining(void *port,void *request) {
  if(!c.lock)return kIOReturnNotReady;
  IOLockLock(c.lock);auto p=display13SSTPort(port);
  const bool valid=p && p[0x115]==1 && !p[0x117] && p[0x10]<=1 && p[0x11A]<=1;
+ const auto ddi=valid ? Display13FBMemory::field<uint32_t>(p,0x120) : UINT32_MAX;
+ const bool needsDSCOff=valid && ddi<2 && ddi==c.bridge.bootPort && c.bootPanelDSCCheckPending && !p[0x11c];
  if(valid)p[0x11A]&=p[0x10];
- IOLockUnlock(c.lock);if(!valid)return kIOReturnNotReady;
+ IOLockUnlock(c.lock);
+ if(!valid || (needsDSCOff && !display13BootPanelDSCOff(port,ddi)))return kIOReturnNotReady;
  return FunctionCast(wrapDisplay13PortTraining,s->orgDisplay13PortTraining)(port,request);
 }
 // Deferred native clock writes are per pipe and protected by the display
@@ -7620,7 +8464,7 @@ bool XE::display13DeferClock(void *access,uint64_t reg,uint32_t value,uintptr_t 
  const auto pipe=unsigned((reg-0x46140)/4);void *port=nullptr;
  // The native caller owns the path/FB mutex. Look up the real pool entry,
  // including partial modesets not yet published to the scanout allocator.
- for(unsigned ddi=3;ddi<7;++ddi)if(s->adlnOutputWiring.dp&(1U<<ddi)) {
+ for(unsigned ddi=0;ddi<7;++ddi)if(s->adlnOutputWiring.links()&(1U<<ddi)) {
   auto candidate=reinterpret_cast<void *(*)(uint32_t)>(s->tglPortByDDI)(ddi);
   auto path=candidate?reinterpret_cast<void *(*)(void *)>(s->orgTGLPathLookup)(candidate):nullptr;
   if(path && Display13FBMemory::field<uint32_t>(path,0x3640)==pipe &&
@@ -7630,7 +8474,8 @@ bool XE::display13DeferClock(void *access,uint64_t reg,uint32_t value,uintptr_t 
  const bool selected=port && access==c.access;
  if(selected) {
   auto &deferred=display13DeferredClocks[pipe];
-  if(display13SSTPort(port) && c.bridge.pipeHeld(power,pipe) && !deferred.pending && !(value&0xf0000000U))deferred={port,value,true};
+  if(display13SSTPort(port) && c.bridge.pipeHeld(power,pipe) && !(value&0xf0000000U) &&
+     (!deferred.pending || (deferred.port==port && deferred.value==value)))deferred={port,value,true};
   else adlnFault(c.clockFaulted,__LINE__);
  }
  IOLockUnlock(c.lock);return selected;
@@ -7652,7 +8497,7 @@ bool XE::display13StopTranscoder(void *port) {
   auto &deferred=display13DeferredClocks[pipe];
   ok=buffer!=UINT32_MAX && conf!=UINT32_MAX && func!=UINT32_MAX && tp!=UINT32_MAX && clock!=UINT32_MAX &&
    !(buffer&0x80000000U) && !(conf&0xc0000000U) && !((func|tp)&0x80000000U) &&
-   (!(clock&0xf0000000U) || (clock>>28)==(ddi<3?ddi+1:ddi+3)) && (!deferred.pending || deferred.port==port);
+   (!(clock&0xf0000000U) || (clock>>28)==ddi+(ddi>=3?3:1)) && (!deferred.pending || deferred.port==port);
   if(ok) {
    if(!(buffer&0x80U))IODelay(8); // DDI disable: idle or >=8us before clock removal.
    const auto value=deferred.pending?deferred.value:(clock&0x0fffffffU);
@@ -7700,20 +8545,21 @@ bool XE::processDisplay13FramebufferSST(KernelPatcher &patcher,size_t index,mach
 
 // Called with the display owner lock held. The native caller owns the port;
 // require its retained platform record and BAR association before sampling it.
-uint8_t *XE::display13SSTPort(void *port,bool unprobed) {
+uint8_t *XE::display13SSTPort(void *port) {
  auto s=callbackXE;auto &c=display13FBPower;auto object=static_cast<OSObject *>(port);
  if(!s->display13FramebufferRequested || s->xeProfile.display!=XELP::Display::XeLPD || !s->display13FBSSTHooksReady ||
     !object || object->getMetaClass()->getClassSize()<0x624 || !c.controller ||
     c.controller!=s->adlnTopologyController || !adlnWriterMappingBound() ||
-    c.clockFaulted || c.memoryFaulted || c.clockStopped || !s->adlnOutputWiring.described())return nullptr;
+    c.clockFaulted || c.memoryFaulted || c.panelFaulted || c.clockStopped || !s->adlnOutputWiring.described())return nullptr;
  auto p=static_cast<uint8_t *>(port);auto config=Display13FBMemory::field<uint32_t *>(p,0x548);
  if(!Display13FBTopology::selected(s->adlnPlatform,config,s->adlnOutputWiring) ||
-    !(s->adlnOutputWiring.dp&(1U<<config[0])) || p[0x117] ||
+    !(s->adlnOutputWiring.links()&(1U<<config[0])) || p[0x117] ||
     Display13FBMemory::field<uint32_t>(p,0x120)!=config[0] ||
-    // Boot adoption runs before the first probePortMode; a Combo port is then
-    // still mode 0. Every AUX/training user requires the probed mode.
-    (Display13FBMemory::field<uint32_t>(p,0x550)!=(config[0]>=3?4U:1U) &&
-     !(unprobed && config[0]<3 && !Display13FBMemory::field<uint32_t>(p,0x550))) ||
+    // The native constructor leaves Combo mode unset until setPortMode.
+    // Firmware handoff and the first link operation may precede that call.
+    // TC modes still require their actual negotiated owner (3/4).
+    (config[0]>=3 ? Display13FBMemory::field<uint32_t>(p,0x550)!=((s->adlnOutputWiring.typeC&(1U<<config[0]))?3U:4U) :
+                   Display13FBMemory::field<uint32_t>(p,0x550)>1U) ||
     Display13FBMemory::field<void *>(p,0x578)!=c.access)return nullptr;
  return p;
 }
@@ -7725,7 +8571,7 @@ bool XE::display13HDMIPort(void *port) {
  return Display13FBTopology::selected(s->adlnPlatform,config,s->adlnOutputWiring) && s->adlnOutputWiring.matchesHDMI(config);
 }
 
-bool XE::display13MainLinkAUX(void *port,bool acquire) {
+bool XE::display13MainLinkAUX(void *port,bool acquire,bool stopping) {
  auto &c=display13FBPower;if(!c.lock)return false;
  OSObject *retired=nullptr;bool ok=false;IOLockLock(c.lock);
  auto p=display13SSTPort(port);
@@ -7736,7 +8582,8 @@ bool XE::display13MainLinkAUX(void *port,bool acquire) {
   if(ddi>=3 && ddi<=6) {
    // Mode owns AUX from before first DPCD through buffer/PLL stop. Do not
    // add the Combo main-link lease or release mode power at buffer-disable.
-   Display13FBTCIO tc{static_cast<OSObject *>(port),ddi-3};ok=tc.owned(ddi) && tc.linkHeld();
+   Display13FBTCIO tc{static_cast<OSObject *>(port),ddi-3};
+   ok=(acquire && !stopping ? tc.owned(ddi) : tc.retainedOwned(ddi)) && tc.linkHeld();
   }
   if(ddi<2 && Display13FBMemory::field<uint32_t>(p,0x590)==0x64000+0x100*ddi) {
    auto &link=c.mainLink[ddi];const auto previous=link.owner;Display13FBPowerIO io{c.map};
@@ -7754,7 +8601,7 @@ bool XE::display13MainLinkAUX(void *port,bool acquire) {
 
 uint32_t XE::wrapDisplay13EnablePort(void *port) {
  auto s=callbackXE;display13PanelTrace(6,Display13FBMemory::field<uint32_t>(port,0x120),0,display13LinkState());
- if(!s->adlnOutputWiring.dp || display13HDMIPort(port))
+ if(!s->adlnOutputWiring.links() || display13HDMIPort(port))
   return FunctionCast(wrapDisplay13EnablePort,s->orgDisplay13EnablePort)(port);
  if(!display13MainLinkAUX(port,true))return kIOReturnNotReady;
  const auto result=FunctionCast(wrapDisplay13EnablePort,s->orgDisplay13EnablePort)(port);
@@ -7764,12 +8611,16 @@ uint32_t XE::wrapDisplay13EnablePort(void *port) {
 
 uint32_t XE::wrapDisplay13DisablePort(void *port) {
  auto s=callbackXE;display13PanelTrace(7,Display13FBMemory::field<uint32_t>(port,0x120),0,display13LinkState());
- if(!s->adlnOutputWiring.dp || display13HDMIPort(port))
+ if(!s->adlnOutputWiring.links() || display13HDMIPort(port))
   return FunctionCast(wrapDisplay13DisablePort,s->orgDisplay13DisablePort)(port);
- if(!display13MainLinkAUX(port,true))return kIOReturnNotReady;
+ if(!display13MainLinkAUX(port,true,true))return kIOReturnNotReady;
+ auto &c=display13FBPower;
+ IOLockLock(c.lock);
+ if(port==c.firmwareLink)c.firmwareLink=nullptr;
+ IOLockUnlock(c.lock);
  const auto result=FunctionCast(wrapDisplay13DisablePort,s->orgDisplay13DisablePort)(port);
  if(!result && s->display13ClockOrderReady && !display13StopTranscoder(port))return kIOReturnNotReady;
- const bool released=display13MainLinkAUX(port,false);
+ const bool released=display13MainLinkAUX(port,false,true);
  return result ? result : released ? 0 : kIOReturnNotReady;
 }
 
@@ -7781,14 +8632,14 @@ uint32_t XE::wrapDisplay13SignalLevels(void *port,uint32_t swing,uint32_t emphas
     Display13FBMemory::field<uint32_t>(port,0x120)>=3)
   return wrapDisplay13TCSignal(port,swing,emphasis,overrideConfig);
  // No protocol replacement for Combo HDMI; preserve the donor's behavior.
- if(!s->adlnOutputWiring.dp || display13HDMIPort(port))
+ if(!s->adlnOutputWiring.links() || display13HDMIPort(port))
   return FunctionCast(wrapDisplay13SignalLevels,s->orgDisplay13SignalLevels)(port,swing,emphasis,overrideConfig);
  if(!c.lock)return kIOReturnNotReady;
  IOLockLock(c.lock);auto p=display13SSTPort(port);uint32_t result=kIOReturnNotReady;
  if(p && !overrideConfig) {
   const auto ddi=Display13FBMemory::field<uint32_t>(p,0x120);TGLComboSignal selected;
   Display13FBPowerIO io{c.map};
-  if(selected.selectADLP(ddi,Display13FBMemory::field<uint32_t>(p,0x124),Display13FBMemory::field<uint32_t>(p,0x128),swing,emphasis) &&
+  if(selected.selectADLP(ddi,Display13FBMemory::field<uint32_t>(p,0x124),Display13FBMemory::field<uint32_t>(p,0x128),swing,emphasis,(s->adlnOutputWiring.panel&(1U<<ddi))!=0,s->firmwarePorts.panel.lowSwing) &&
      Display13FBMemory::field<uint32_t>(p,0x620)==selected.base+0x804 &&
      Display13FBMemory::field<uint32_t>(p,0x5C8)==selected.base+0x28 &&
      Display13FBMemory::field<uint32_t>(c.access,0x60)>=selected.base+0xBA0 && c.bridge.ddiHeld(io,ddi)) {
@@ -7802,7 +8653,7 @@ uint32_t XE::wrapDisplay13SignalLevels(void *port,uint32_t swing,uint32_t emphas
 
 uint32_t XE::wrapDisplay13TrainingPattern(void *path,uint32_t pattern) {
  auto s=callbackXE;auto &c=display13FBPower;display13PanelTrace(8,pattern,0,display13LinkState());
- if(!s->adlnOutputWiring.dp)return FunctionCast(wrapDisplay13TrainingPattern,s->orgDisplay13TrainingPattern)(path,pattern);
+ if(!s->adlnOutputWiring.links())return FunctionCast(wrapDisplay13TrainingPattern,s->orgDisplay13TrainingPattern)(path,pattern);
  auto object=static_cast<OSObject *>(path);
  if(!c.lock || !object || object->getMetaClass()->getClassSize()<0x3730)return kIOReturnNotReady;
  if(display13HDMIPort(Display13FBMemory::field<void *>(path,0x3648)))
@@ -7835,7 +8686,7 @@ uint32_t XE::wrapDisplay13TrainingPattern(void *path,uint32_t pattern) {
         (!r.reason || (r.reason==2 && r.clockBefore==r.clockWanted && r.funcBefore==r.funcWanted));
     }
    } else {
-    const auto r=XELP::SSTProgram::framing(read,write,binding.pipe,p[0x11A],false,false,0,true);
+    const auto r=XELP::SSTProgram::framing(read,write,binding.pipe,p[0x11A],(s->adlnOutputWiring.panel&(1U<<binding.ddi))!=0,s->tglSinkFramingReady,p[0x118],true);
     ok=r.ready && r.after!=UINT32_MAX && !(r.after&0x08000000U) && (!r.active || r.after==r.wanted);
    }
   }
@@ -8119,7 +8970,7 @@ void XE::wrapDisplay13GMBusWrite(void *access,uint64_t reg,uint32_t value) {
         // No DMC program is loaded (-disablegfxfirmware): DC3CO/DC5/DC6 would
         // power-gate the display engine, including AUX, once pipes go idle.
         if(reg==0x45504)value&=~((1U<<30)|3U);
-        display13PanelWriteRecord(reg,original,value,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+        display13PanelWriteRecord(static_cast<uint32_t>(reg),original,value,reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
     }
     // DISPLAY13_COMBO_FRACTION: qualified nominal writer, physical reference,
     // retained controller/manager. No MMIO or other port's PLL inference.
@@ -8277,9 +9128,63 @@ bool XE::processFramebufferAGDC(KernelPatcher &patcher,size_t index,mach_vm_addr
         {client,wrapFramebufferUserClient,orgFramebufferUserClient},
         {callback,wrapFramebufferAGDCCallback,orgFramebufferAGDCCallback}
     };
-    const bool ready=patcher.routeMultipleShort(index,routes,arrsize(routes),address,size);patcher.clearError();
+    bool ready=patcher.routeMultipleShort(index,routes,arrsize(routes),address,size);patcher.clearError();
+    if(ready)ready=processDisplay13TrialAGDC(patcher,index,address,size);
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13AGDCGuardReady",ready);
     return ready;
+}
+
+// This belongs to the opt-in DSI bootstrap experiment, not the USB-C backend.
+// A disconnected temporary boot port needs an explicit native retirement when
+// policy first replaces it. Real DSI support can remove this experiment whole.
+bool XE::processDisplay13TrialAGDC(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+    if(!display13FramebufferRequested || !checkKernelArgument("-wex-dsi-hdmi-test"))return true;
+    const char *symbol="__ZN31AppleIntelFramebufferController30commitResourceConfigurationSetEP30AGDCResourceConfigurationSet_tS1_";
+    const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size);patcher.clearError();
+    const uint8_t entry[]={0x55,0x48,0x89,0xe5,0x53,0x50};
+    if(size<=0x670B9 || fn!=address+0x66F6E || memcmp(reinterpret_cast<void *>(fn),entry,sizeof(entry)))return false;
+    KernelPatcher::RouteRequest route(symbol,wrapDisplay13TrialCommit,orgDisplay13TrialCommit);
+    const bool ready=patcher.routeMultipleShort(index,&route,1,address,size);patcher.clearError();return ready;
+}
+
+uint32_t XE::wrapDisplay13TrialCommit(void *controller,void *request,void *output) {
+    auto req=static_cast<uint32_t *>(request);
+    const auto count=req ? req[0]:0;
+    const auto index=req && output && count && count<=16 ? req[4]:UINT32_MAX;
+    auto fb=tglResourceFB(controller,index);
+    // Opt-in DSI handoff trial only: an unplugged temporary boot connector
+    // never becomes online, so policy does not retire its boot allocation.
+    // Use the normal stop/free path before committing a different live port.
+    if(callbackXE->display13FramebufferRequested && checkKernelArgument("-wex-dsi-hdmi-test") &&
+       fb && count==1 && display13RetirementHealthy() &&
+       !Display13FBMemory::field<uint8_t>(fb,0x1E0) &&
+       Display13FBMemory::field<uint8_t>(fb,0x44DE) &&
+       Display13FBMemory::field<uint8_t>(fb,0x1E7) &&
+       Display13FBMemory::field<uint32_t>(fb,0x49E8)==1 &&
+       Display13FBMemory::field<uint32_t>(fb,0x4A00)==1) {
+        auto path=Display13FBMemory::singlePath<OSObject *>(fb);
+        const auto binding=adlnInspectPathBinding(static_cast<IOService *>(fb),path,
+            callbackXE->adlnPlatform,callbackXE->adlnOutputWiring);
+        const auto target=req[0x48/4];
+        auto port=path ? Display13FBMemory::field<OSObject *>(path,0x3648) : nullptr;
+        auto next=target && target<=9 && callbackXE->tglPortByDDI ?
+            reinterpret_cast<OSObject *(*)(uint32_t)>(callbackXE->tglPortByDDI)(target-1) : nullptr;
+        if(binding.status==TGLFBBinding::Status::Complete && port && next &&
+           next!=port && next->getMetaClass()->getClassSize()>=0x580 &&
+           Display13FBTopology::selected(callbackXE->adlnPlatform,
+               Display13FBMemory::field<uint32_t *>(next,0x548),callbackXE->adlnOutputWiring) &&
+           Display13FBMemory::field<uint32_t>(next,0x120)==target-1 &&
+           Display13FBMemory::field<uint32_t>(path,0x3644)>=1 &&
+           Display13FBMemory::field<uint32_t>(path,0x3644)<=2 &&
+           Display13FBMemory::field<uint32_t>(port,0x554)<2 &&
+           Display13FBMemory::field<uint32_t>(next,0x554)>1) {
+            const auto retired=wrapDisplay13FreeResources(fb);
+            uint32_t record[]={1,binding.ddi,target-1,retired};
+            IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13TrialBootRetire",record,sizeof(record));
+            if(retired)return retired;
+        }
+    }
+    return FunctionCast(wrapDisplay13TrialCommit,callbackXE->orgDisplay13TrialCommit)(controller,request,output);
 }
 
 uint32_t XE::wrapFramebufferUserClient(IOService *fb,void *task,void *security,uint32_t type,void **client) {
@@ -8367,6 +9272,7 @@ uint32_t XE::wrapAlderLakeNPortDDC(OSObject *port,uint32_t block,uint8_t *data,b
     auto root=IORegistryEntry::getRegistryRoot();if(selected)root->setProperty("N97FBPortDDCEntry",r,sizeof(r));
     const auto result=FunctionCast(wrapAlderLakeNPortDDC,callbackXE->orgAlderLakeNPortDDC)(port,block,data,force);r[3]=result;
     if(selected)display13PanelTrace(11,block,result,config?config[0]:9,display13LinkState());
+    cachePanelDepth(port,block,data,result);
     if(selected) {
         if(!result && data && (block==1 || block==2)) {
             uint32_t sum=0;for(unsigned i=0;i<128;++i)sum+=data[i];r[4]=sum&255;
@@ -8391,16 +9297,26 @@ bool XE::prepareDisplay13BootScanout(IOPCIDevice *pci) {
         void delay(){IODelay(100);}
     } io{reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()),map->getLength()};
     const bool mapped=io.base && io.bytes==0x1000000;
+    if(adlnOutputWiring.dsi) {
+        // Preserve the DSI GOP exactly. Native power/path adoption follows;
+        // normal-plane reinitialization would destroy the inherited source.
+        const bool ready=mapped && dsiBoot.complete() && XELP::DSI::verifyBootPrefix(io,dsiBoot,xelpMemory);
+        pci->setProperty("WEXDSIBootHandoff",&dsiBoot,sizeof(dsiBoot));
+        map->release();return ready;
+    }
     const auto boot=AlderLakeN::readDisplay(io,mapped);
     uint32_t trans=UINT32_MAX;AlderLakeN::value(boot,0x60400,trans);
     const auto ddi=Display13FBTopology::bootstrapDDI(adlnOutputWiring,
         boot.status==AlderLakeN::ReadoutStatus::Complete,boot.poweredPipes,boot.activePipes,trans,true);
-    const bool dp=ddi<7 && (adlnOutputWiring.dp&(1U<<ddi));
+    if(!display13PortReady(ddi,true)) {map->release();return false;}
+    const bool dp=(adlnOutputWiring.links()&(1U<<ddi))!=0;
     auto tc=Display13TC::Boot::capture(io,mapped && ddi>=3,ddi,0,dp);
     if(ddi>=3 && ddi<7)pci->setProperty("WEXDisplay13TCBoot",&tc,sizeof(tc));
     auto result=Display13Boot::prepareLinear(io,boot,mapped,ddi,xelpMemory,ddi>=3?&tc:nullptr,
+        ddi<2 && (adlnOutputWiring.panel&(1U<<ddi))?AlderLakeN::GOPProtocol::EDP:
         dp?AlderLakeN::GOPProtocol::DP:AlderLakeN::GOPProtocol::TMDS);
     map->release();
+    if(result.status==AlderLakeN::LinearStatus::Success)display13PreparedDDI=ddi;
     IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13BootHandoff",&result,sizeof(result));
     SYSLOG("igfx","Display13 native handoff status=%u writes=%u restored=%u",
         static_cast<unsigned>(result.status),result.writes,result.restored);
@@ -8412,26 +9328,34 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 	if(s->tglObservationController==that)s->tglObservationController=nullptr;
 	if(!pci)return false;
     const auto board=s->display13BoardWiring(provider);
-    if(!Display13FBTopology::supportedWiring(board,s->xeProfile.display==XELP::Display::XeLPD,s->display13ComboDP()) ||
-       board.selected()!=s->adlnOutputWiring.selected())return false;
-    if((board.selected()&0x78) && (!s->display13FBTCHooksReady || !s->display13TCProbeReady)) {
-        IORegistryEntry::getRegistryRoot()->setProperty("ADLPFBTCUnavailable",true);return false;
+    const auto &bootWiring=s->adlnOutputWiring;
+    if(!Display13FBTopology::supportedWiring(board,s->xeProfile.display==XELP::Display::XeLPD,checkKernelArgument("-wex-dsi-adopt"),s->display13ComboDP()) ||
+       board.hdmi!=bootWiring.hdmi || board.dp!=bootWiring.dp || board.typeC!=bootWiring.typeC ||
+       board.panel!=bootWiring.panel || board.dsi!=bootWiring.dsi || memcmp(board.ddc,bootWiring.ddc,sizeof(board.ddc)))return false;
+    if(board.dsi) {
+        const bool disposal=s->dsiFreePlane && s->dsiFreeScaler && s->dsiDetachPath && s->dsiRemovePath && s->dsiPipeMap;
+        const bool ready=s->display13DSIModeHooksReady && s->dsiNativeWriterHooksReady &&
+            s->dsiBootProbeReady && s->dsiCacheHooksReady && disposal;
+        uint64_t record[] {1,ready,s->display13DSIModeHooksReady,s->dsiNativeWriterHooksReady,
+            s->dsiBootProbeReady,s->dsiCacheHooksReady,disposal};
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIStartupHooks",record,sizeof(record));
+        if(!ready)return false;
     }
- const auto contract=XELP::DisplayContract::display13(s->display13Available(),s->adlnOutputWiring.dp!=0);
- const bool ready=s->display13FramebufferRequested && s->display13BootReady && s->tglActive &&
-  contract.ready() && pci && xelpDisplay13Device(pci);
+ const auto contract=XELP::DisplayContract::display13(s->display13Available());
  uint64_t contractRecord[]={1,contract.required,contract.available,contract.missing()};
  that->setProperty("WEXDisplayStartupContract",contractRecord,sizeof(contractRecord));
  if(!contract.ready())for(uint64_t bit=1;bit;bit<<=1)if(contract.missing()&bit)
   SYSLOG("igfx","Display13 missing operation %s",XELP::DisplayContract::name(bit));
-	that->setProperty("N97FramebufferBackendReady",ready);
-	if(!ready)return false;
 	const bool dualReady=s->display13BootReady && s->adlnScanoutDisableFB && s->orgAlderLakeNSysMemAllocate && s->orgAlderLakeNSysMemFree &&
 		(!adlnFixedSysMemEnabled || display13FBSysMem.lock) && display13FBSysMem.retireLock && s->adlnWorkLoopInGate && s->adlnWorkLoopTryClose && s->adlnWorkLoopOpen;
 	uint64_t dualPolicy[] {1,s->adlnOutputWiring.selected(),dualReady,s->display13BootReady,s->adlnScanoutDisableFB!=0,
 		s->orgAlderLakeNSysMemAllocate!=0,s->orgAlderLakeNSysMemFree!=0,display13FBSysMem.lock!=nullptr,display13FBSysMem.retireLock!=nullptr,adlnFixedSysMemEnabled};
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FramebufferDualPolicy",dualPolicy,sizeof(dualPolicy));
-	if(Display13FBTopology::multiOutputWiring(s->adlnOutputWiring) && !dualReady)return false;
+	const bool ready=s->display13FramebufferRequested && s->display13BootReady && s->tglActive &&
+	    contract.ready() && xelpDisplay13Device(pci) &&
+	    (!Display13FBTopology::multiOutputWiring(s->adlnOutputWiring) || dualReady);
+	that->setProperty("N97FramebufferBackendReady",ready);
+	if(!ready)return false;
 	// Native provider-workloop mode creates/binds the PCI interrupt source in
 	// controller start, rather than waiting for an accelerator or FB open.
 	// This backend supports linear boot surfaces and Y-tiled native scanout,
@@ -8480,6 +9404,7 @@ bool XE::wrapDisplay13FramebufferStart(IOService *that,IOService *provider) {
 	return accepted;
 }
 
+
 // -wex-adlp-edp diagnostics: one bit per display13SSTPort / adoptDPBootAUX
 // condition that fails, evaluated read-only under the owner lock.
 void XE::display13SSTPortRecord(void *port) {
@@ -8498,10 +9423,10 @@ void XE::display13SSTPortRecord(void *port) {
  if(!(f&8)) {
   auto p=static_cast<uint8_t *>(port);auto config=Display13FBMemory::field<uint32_t *>(p,0x548);
   if(!Display13FBTopology::selected(s->adlnPlatform,config,s->adlnOutputWiring))f|=0x400;
-  if(config && !(s->adlnOutputWiring.dp&(1U<<config[0])))f|=0x800;
+  if(config && !(s->adlnOutputWiring.links()&(1U<<config[0])))f|=0x800;
   if(p[0x117])f|=0x1000;
   if(config && Display13FBMemory::field<uint32_t>(p,0x120)!=config[0])f|=0x2000;
-  if(config && Display13FBMemory::field<uint32_t>(p,0x550)!=(config[0]>=3?4U:1U))f|=0x4000;
+  if(config && (config[0]>=3 ? Display13FBMemory::field<uint32_t>(p,0x550)!=((s->adlnOutputWiring.typeC&(1U<<config[0]))?3U:4U) : Display13FBMemory::field<uint32_t>(p,0x550)>1U))f|=0x4000;
   if(Display13FBMemory::field<void *>(p,0x578)!=c.access)f|=0x8000;
   r[2]=config?config[0]:UINT64_MAX;r[3]=p[0x117];r[4]=Display13FBMemory::field<uint32_t>(p,0x120);
   r[5]=Display13FBMemory::field<uint32_t>(p,0x550);r[6]=Display13FBMemory::field<uint32_t>(p,0x554);
@@ -8510,7 +9435,7 @@ void XE::display13SSTPortRecord(void *port) {
  }
  IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13SSTPortReject",r,sizeof(r));
 }
-template<class IO> static void display13ComboAdoptRecord(void *port,IO &io,const AlderLakeN::DisplayReadout &boot,unsigned ddi) {
+template<class IO> __attribute__((noinline)) static void display13ComboAdoptRecord(void *port,IO &io,const AlderLakeN::DisplayReadout &boot,unsigned ddi) {
  auto &c=display13FBPower;auto &b=c.bridge;auto &link=c.mainLink[ddi];
  uint64_t r[10] {1};uint64_t &f=r[1];
  if(!port)f|=1;
@@ -8547,7 +9472,10 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
 		Display13FBMemory::field<IOWorkLoop *>(controller,0xE00)==workLoop;
 	uint64_t record[32] {};Display13Power::Result result;
 	IOLockLock(c.lock);
-	if(sourceBound && !c.workLoop) {workLoop->retain();c.workLoop=workLoop;}
+	if(c.bridge.bootAdopted && sourceBound && workLoop==c.workLoop && controller==c.controller) {
+        IOLockUnlock(c.lock);return;
+    }
+    if(sourceBound && !c.workLoop) {workLoop->retain();c.workLoop=workLoop;}
 	auto fb=c.pipe[0].memoryFramebuffer;
 	auto pci=controller ? OSDynamicCast(IOPCIDevice,controller->getProvider()) : nullptr;
 	// Controller start can publish PCI-backed FB children before the controller
@@ -8636,28 +9564,48 @@ void XE::wrapAlderLakeNSetupWorkLoop(IOService *controller,IOWorkLoop *workLoop)
 			valid=enabled && !c.bridge.state.faulted && !c.memoryFaulted && !c.clockFaulted;
 		}
 		check[37]=valid;
-		if(valid) {
+        if(valid && callbackXE->adlnOutputWiring.dsi) {
+            IOLockUnlock(c.lock);
+            const bool adopted=callbackXE->adoptDSIBootPath(fb,path);
+            IOLockLock(c.lock);
+            result.status=adopted ? Display13Power::Status::Complete : Display13Power::Status::NotReady;
+        } else if(valid) {
 			if(!c.bridge.bootAdopted) {
                 const auto ddi=c.bridge.bootPort;
-                const bool dp=ddi<7 && (callbackXE->adlnOutputWiring.dp&(1U<<ddi));
+                const bool dp=ddi<7 && (callbackXE->adlnOutputWiring.links()&(1U<<ddi));
                 bool linked=!dp;
-                const bool comboBoot=ddi<2;
-                if(dp && !display13SSTPort(port,comboBoot))display13SSTPortRecord(port);
-                if(dp && display13SSTPort(port,comboBoot)) {
-                    Display13FBBootIO io{c.map};const auto boot=AlderLakeN::readDisplay(io,true);
+                if(dp && !display13SSTPort(port) && callbackXE->display13PanelDP)display13SSTPortRecord(port);
+                if(dp && display13SSTPort(port)) {
+                    Display13FBBootIO io{c.map};auto &boot=c.displayScratch;AlderLakeN::readDisplay(io,true,boot);
                     if(ddi>=3) {
                         const auto source=Display13TC::Boot::capture(io,true,ddi,0);
                         Display13FBTCIO tc{port,ddi-3};
                         linked=tc.owned(ddi) && tc.linkHeld() && boot.activePipes==1 &&
                             AlderLakeN::dpSourceUnchanged(io,boot,0,ddi,0,&source);
                     } else if(ddi<2) {
-                        display13ComboAdoptRecord(port,io,boot,ddi);
-                        result=AlderLakeN::adoptDPBootAUX(io,boot,c.bridge,c.mainLink[ddi],reinterpret_cast<uintptr_t>(port),ddi);
+                        if(callbackXE->display13PanelDP)display13ComboAdoptRecord(port,io,boot,ddi);
+                        result=AlderLakeN::adoptDPBootAUX(io,boot,c.bridge,c.mainLink[ddi],reinterpret_cast<uintptr_t>(port),ddi,(callbackXE->adlnOutputWiring.panel&(1U<<ddi))!=0);
                         linked=result.status==Display13Power::Status::Complete;
                         if(linked)port->retain(); // Released only after real buffer stop/idle.
                     }
                 }
-                if(linked)result=c.bridge.adoptBootPath(reinterpret_cast<uintptr_t>(path),0,ddi);
+                if(linked) {
+                    result=c.bridge.adoptBootPath(reinterpret_cast<uintptr_t>(path),0,ddi);
+                    if(result.status==Display13Power::Status::Complete) {
+                        c.firmwarePlane=r;
+                        if(dp) {
+                            c.firmwareLink=port;
+                            // Adoption owns the next plain-link DSC check, even
+                            // if source/sink state disappears before comparison.
+                            if(c.bootPanel && ddi<2) {
+                                c.bootPanelDSCCheckPending=true;
+                                uint32_t ctl2=0,cmtg=0;
+                                c.bootPanelCMTGSecondary=ddi==0 && AlderLakeN::value(c.displayScratch,0x60404,ctl2) &&
+                                    AlderLakeN::value(c.displayScratch,0x6fa88,cmtg) && AlderLakeN::cmtgSecondaryA(ctl2,cmtg);
+                            }
+                        }
+                    }
+                }
                 else result.status=Display13Power::Status::NotReady;
             }
 			else if(c.bridge.bootPath==reinterpret_cast<uintptr_t>(path))result.status=Display13Power::Status::Complete;
@@ -8688,6 +9636,7 @@ bool XE::wrapAlderLakeNScanoutAllocate(IOService *fb) {
 		binding=adlnInspectPathBinding(fb,Display13FBMemory::singlePath<OSObject *>(fb),callbackXE->adlnPlatform,callbackXE->adlnOutputWiring);
 		pipe=binding.pipe;
 	}
+	if(dsiPendingTarget(fb) || dsiSharedWriterStopped(fb,pipe)) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);return false;}
 	record[12]=pipe;record[13]=static_cast<uint32_t>(binding.status);record[14]=dual;
 	if(pipe<3 && !c.pipe[pipe].destroyingPath && (!dual || binding.status==TGLFBBinding::Status::Complete) &&
 		(c.bridge.bootAdopted || !pipe) && callbackXE->display13FBMemoryHooksReady && controller && c.bridge.begun &&
@@ -8755,6 +9704,7 @@ void XE::wrapAlderLakeNScanoutSetup(IOService *fb) {
 	IOWorkLoop *acquiredSwapGate=nullptr;OSObject *stopPath=nullptr;bool stopSwap=false;
 	IOLockLock(c.lock);
 	pipe=Display13FBMemory::boundPipe(c.pipe,fb);record[18]=pipe;
+	if(dsiPendingTarget(fb) || dsiSharedWriterStopped(fb,pipe)) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);return;}
 	const auto binding=adlnInspectPathBinding(fb,Display13FBMemory::singlePath<OSObject *>(fb),callbackXE->adlnPlatform,callbackXE->adlnOutputWiring);
 	record[19]=static_cast<uint32_t>(binding.status);
 	if(callbackXE->display13FBMemoryHooksReady && pipe<3 && !c.pipe[pipe].destroyingPath && !c.memoryFaulted &&
@@ -8778,7 +9728,7 @@ void XE::wrapAlderLakeNScanoutSetup(IOService *fb) {
         swap[5]=transition.aperture;swap[6]=transition.replace;swap[7]=stolen;
         if(transition.replace && !stolen) {
             Display13FBIRQIO io {c.map->getVirtualAddress()};
-            const bool stopped=Display13FBIRQ::consumersStopped(io,1U<<pipe);swap[8]=stopped;
+            const bool stopped=Display13FBIRQ::consumersStopped(io,1U<<pipe,c.transcoders);swap[8]=stopped;
             {
                 stopPath=Display13FBMemory::singlePath<OSObject *>(fb);
                 const bool bound=c.workLoop && Display13FBMemory::field<IOWorkLoop *>(controller,0xE00)==c.workLoop;
@@ -8814,7 +9764,7 @@ void XE::wrapAlderLakeNScanoutSetup(IOService *fb) {
         IOLockLock(c.lock);
         const auto current=adlnInspectPathBinding(fb,Display13FBMemory::singlePath<OSObject *>(fb),callbackXE->adlnPlatform,callbackXE->adlnOutputWiring);
         swap[15]=static_cast<uint32_t>(current.status);
-        Display13FBIRQIO io {c.map->getVirtualAddress()};swap[16]=Display13FBIRQ::consumersStopped(io,1U<<pipe);
+        Display13FBIRQIO io {c.map->getVirtualAddress()};swap[16]=Display13FBIRQ::consumersStopped(io,1U<<pipe,c.transcoders);
         admitted=current.status==TGLFBBinding::Status::Complete && current.pipe==pipe && current.ddi==binding.ddi &&
             Display13FBMemory::singlePath<OSObject *>(fb)==stopPath && swap[16] && !c.bridge.state.faulted &&
             !c.clockFaulted && !c.memoryFaulted;
@@ -8860,6 +9810,7 @@ void XE::wrapAlderLakeNScanoutFree(IOService *fb) {
 	auto &c=display13FBPower;if(!c.lock || !fb || fb->getMetaClass()->getClassSize()<0x4B90)return;
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return;
 	IORecursiveLockLock(mutex);
+    if(dsiPendingTarget(fb)){IORecursiveLockUnlock(mutex);return;}
 	uint64_t record[30] {},handoff[8] {1};bool freed=false;IOLockLock(c.lock);
 	const auto pool=c.controller ? Display13FBMemory::pool(c.controller) : Display13FBMemory::Pool {};
 	const bool associated=fb==c.pipe[0].memoryFramebuffer && display13FBAssociations(c.controller,0x1C20,fb,fb->getMetaClass()->getClassSize(),display13FBExpectedOwner(c.controller));
@@ -8880,6 +9831,7 @@ void XE::wrapAlderLakeNScanoutFree(IOService *fb) {
 			// state1 this native branch only returns the FB index: FreeSysMem
 			// neither rewrites PTEs nor frees backing. Keep live WM/DDB/IRQ and
 			// the entire stolen reservation until the native mode switch.
+			c.firmwarePlane={};
 			handoff[1]=1;handoff[2]=index;handoff[3]=mask;handoff[4]=pool.pages;
 			FunctionCast(wrapAlderLakeNScanoutFree,callbackXE->orgAlderLakeNScanoutFree)(fb);
 			freed=Display13FBMemory::field<uint8_t>(fb,0x4288)==0xFF &&
@@ -8898,6 +9850,7 @@ void XE::wrapAlderLakeNScanoutFree(IOService *fb) {
 			}
 			record[18]=stopped;
 			if(stopped) {
+				c.firmwarePlane={};
 				if(surface)__atomic_store_n(&c.pipe[0].publishedScanout,uintptr_t(0),__ATOMIC_RELEASE);
 				// Native surface release takes accelerator locks. The FB mutex
 				// serializes resource lifetime; our owner lock cannot span it.
@@ -8936,7 +9889,9 @@ bool XE::adlnFreeStoppedPipe(IOService *fb) {
     auto &c=display13FBPower;auto &irq=display13FBIRQ;
     if(!c.lock || !display13FBSysMem.retireLock || !fb || fb->getMetaClass()->getClassSize()<0x4B90)return false;
     auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return false;
-    IORecursiveLockLock(mutex);IORecursiveLockLock(display13FBSysMem.retireLock);IOLockLock(c.lock);
+    IORecursiveLockLock(mutex);
+    if(dsiPendingTarget(fb)){IORecursiveLockUnlock(mutex);return false;}
+    IORecursiveLockLock(display13FBSysMem.retireLock);IOLockLock(c.lock);
     const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
     uint64_t record[24] {1,pipe};bool freed=false,held=false;uint32_t master=0,blocked=0;bool enabled=false;
     auto controller=static_cast<IOService *>(c.controller);
@@ -9004,6 +9959,7 @@ bool XE::adlnFreeStoppedPipe(IOService *fb) {
         }
     }
     if(ready) {
+        if(!pipe)c.firmwarePlane={};
         // Only the native FB mutex and the separate release serializer span
         // the original GPU allocator callbacks; the display owner lock drops.
         IOLockUnlock(c.lock);
@@ -9036,8 +9992,18 @@ bool XE::adlnFreeStoppedPipe(IOService *fb) {
     return freed;
 }
 
+
+
 uint32_t XE::releaseDisplay13Path(IOService *fb,OSObject *path) {
-    if(!Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring)) {
+    if(!Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring) && !callbackXE->adlnOutputWiring.dsi) {
+        auto &c=display13FBPower;
+        if(c.lock) {
+            IOLockLock(c.lock);
+            if(fb==c.pipe[0].memoryFramebuffer && c.bridge.forgetBootPath(reinterpret_cast<uintptr_t>(path))) {
+                c.firmwareLink=nullptr;c.firmwarePlane={};
+            }
+            IOLockUnlock(c.lock);
+        }
         FunctionCast(wrapAlderLakeNFreePath,callbackXE->orgAlderLakeNFreePath)(fb,path);return 0;
     }
     auto &c=display13FBPower;
@@ -9076,6 +10042,15 @@ uint32_t XE::releaseDisplay13Path(IOService *fb,OSObject *path) {
         adlnFault(c.memoryFaulted,__LINE__);IOLockUnlock(c.lock);
         IORecursiveLockUnlock(mutex);path->release();fb->release();return kIOReturnNotReady;
     }
+    // DSI has no audio link or normal-DDI port reset. Dispose only its proven
+    // stopped native CPU associations and PG lease, never the full donor body.
+    if(callbackXE->adlnOutputWiring.dsi && dsiLifecycleTarget(fb,path)) {
+        if(!selected || !callbackXE->disposeDSIPath(fb,path)) {
+            IOLockLock(c.lock);if(pipe<3)c.pipe[pipe].destroyingPath=false;
+            adlnFault(c.memoryFaulted,__LINE__);IOLockUnlock(c.lock);
+            IORecursiveLockUnlock(mutex);path->release();fb->release();return kIOReturnNotReady;
+        }
+    } else
     FunctionCast(wrapAlderLakeNFreePath,callbackXE->orgAlderLakeNFreePath)(fb,path);
     IOLockLock(c.lock);
     record[6]=countOffset ? Display13FBMemory::field<uint32_t>(fb,countOffset) : UINT32_MAX;
@@ -9083,7 +10058,9 @@ uint32_t XE::releaseDisplay13Path(IOService *fb,OSObject *path) {
     if(selected) {
         if(released && detached && removed && Display13FBMemory::boundPipe(c.pipe,fb)==pipe) {
             __atomic_store_n(&c.pipe[pipe].publishedScanout,uintptr_t(0),__ATOMIC_RELEASE);
-            c.bridge.forgetBootPath(reinterpret_cast<uintptr_t>(path));
+            if(c.bridge.forgetBootPath(reinterpret_cast<uintptr_t>(path))) {
+                c.firmwareLink=nullptr;c.firmwarePlane={};
+            }
             withdrawn=__atomic_exchange_n(&c.pipe[pipe].memoryFramebuffer,static_cast<IOService *>(nullptr),__ATOMIC_ACQ_REL);
             c.pipe[pipe].powerPath={};
             __atomic_fetch_and(&display13FBIRQ.admittedPipes,~(1U<<pipe),__ATOMIC_RELEASE);
@@ -9094,6 +10071,7 @@ uint32_t XE::releaseDisplay13Path(IOService *fb,OSObject *path) {
     record[7]=released;record[8]=detached;record[9]=removed;record[10]=withdrawn!=nullptr;
     record[11]=c.memoryFaulted;record[12]=c.dbuf.selected;record[13]=c.dbuf.consumers;record[14]=c.dbuf.unretired;record[15]=countOffset;
     IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);
+    if(removed)drainDisplay13TCMode(binding.ddi);
     OSSafeReleaseNULL(withdrawn);path->release();fb->release();
     adlnPublishMemory("N97FBPathFree",pipe,record,sizeof(record));
     return selected && !removed ? kIOReturnNotReady : 0;
@@ -9130,8 +10108,21 @@ IOMemoryDescriptor *XE::wrapAlderLakeNAperture(IOService *fb,int apertureIndex) 
 			const auto layout=Display13FBMemory::poolLayout(c.controller,0x1C20,0x10000000);
 			backing=adlnInspectSysMem(static_cast<IOService *>(c.controller),fb,slot,layout).status==Display13FBSysMem::Status::Complete;
 		}
-		if(!parent || !backing ||
-			!Display13FBMemory::apertureRange(c.pipe[pipe].memory.pool,base,(bytes+4095)&~4095U,parent->getLength()))parent=nullptr;
+		// IOGraphics may ask before the first DSI mode transaction has set
+		// dimensions, including while P2's private identification backing is
+		// armed. The validated GOP pool is still owned, but no client aperture
+		// was published. Return unavailable without poisoning that shared owner.
+		// Nonzero invalid ranges and lost backing retain the fault path below.
+		if(!base && !bytes && parent && backing && !slot && callbackXE->adlnOutputWiring.dsi==1 &&
+		   dsiModeTarget(fb) && !callbackXE->dsiStopAttempted) {
+			IOLockUnlock(c.lock);return nullptr;
+		}
+		// computeTransformAndSetDimensions publishes pitch * physical height
+        // at +4314. Check its full product before admitting a partial page.
+        const bool lengthValid=!(bytes&4095) || bytes==
+            uint64_t(Display13FBMemory::field<uint32_t>(fb,0x4334))*Display13FBMemory::field<uint32_t>(fb,0x4324);
+        if(!parent || !backing || !lengthValid ||
+            !Display13FBMemory::apertureRange(c.pipe[pipe].memory.pool,base,bytes,parent->getLength()))parent=nullptr;
 		if(parent)parent->retain();else {
 			uint64_t record[] {1,f[0x1E0],Display13FBMemory::field<uint8_t>(fb,0x4288),Display13FBMemory::field<uint32_t>(c.controller,0xDF0),base,bytes,
 				backing,c.pipe[pipe].memory.pool.state,c.pipe[pipe].memory.pool.pages};
@@ -9173,7 +10164,7 @@ Display13Clock::Readout XE::adlnClockReadout(IOService *controller) {
 				}
 				uint32_t read(uint32_t reg) const {return *reinterpret_cast<volatile uint32_t *>(base+reg);}
 			} io {static_cast<uintptr_t>(map->getVirtualAddress())};
-			r=Display13Clock::read(io);
+			r=Display13Clock::read(io,display13ClockVariant());
 		}
 		OSSafeReleaseNULL(map);
 	}
@@ -9219,7 +10210,7 @@ void XE::wrapAlderLakeNClockSet(IOService *controller,uint64_t nativeHz) {
 			Display13FBClockGuard guard;
 			const bool idle=!Display13WM::busyPipes(c.pipe) && !c.dbuf.updating;
 			const bool cold=idle && !active && adlnBeginClockGuard(guard);
-			const auto current=Display13Clock::read(io);
+			const auto current=Display13Clock::read(io,display13ClockVariant());
 			const bool changing=current.nativeHz()!=nativeHz;
 			if(changing && idle && active==1 && mutex && !c.pipe[0].wmPending && !c.dbuf.unretired && !c.dbuf.faulted &&
 				current.status==Display13Clock::Status::Complete && c.pipe[0].wmLatch.status==Display13WM::Status::Complete &&
@@ -9231,7 +10222,7 @@ void XE::wrapAlderLakeNClockSet(IOService *controller,uint64_t nativeHz) {
 			// the current Hz plus target bandwidth qualifies it BEFORE crawl;
 			// a second latch at the actual new Hz qualifies the new certificate.
 			if(changing && activeReady)c.pipe[0].watermarkClockHz=0;
-			result=Display13Clock::set(io,nativeHz,{c.bridge.bootAdopted && (active || cold),wmReady,active});
+			result=Display13Clock::set(io,nativeHz,{c.bridge.bootAdopted && (active || cold),wmReady,active},display13ClockVariant());
 			if(cold && result.status==Display13Clock::ChangeStatus::Complete)adlnInvalidateWM();
 			if(changing && activeReady && result.status==Display13Clock::ChangeStatus::Complete) {
 				afterWM=adlnVerifyWMLatch(fb,result.after.nativeHz(),nativeHz);c.pipe[0].wmLatch=afterWM;
@@ -9255,6 +10246,27 @@ void XE::wrapAlderLakeNClockSet(IOService *controller,uint64_t nativeHz) {
 	IORegistryEntry::getRegistryRoot()->setProperty("N97FBClockChange",&result,sizeof(result));
 }
 
+// Caller holds the display owner lock throughout this transaction.
+static void adlnSetColdClock(Display13FBClockIO &clockIO,uint64_t nativeHz,
+    Display13Clock::Change &result,uint64_t *evidence) {
+    auto &c=display13FBPower;
+    // Cold clock programming needs no peer framebuffer certificate.
+    // Keep the owner lock throughout: every WEX clock/WM/DBUF writer
+    // shares it. The guard additionally masks/drains IRQ handlers and
+    // checks every powered plane, cursor, DSB and transcoder, including
+    // unpublished consumers. Never wait for the workloop gate while a
+    // donor caller may hold a framebuffer mutex needed by that gate.
+    Display13FBClockGuard guard;
+    const bool idle=!Display13WM::busyPipes(c.pipe) && !c.dbuf.updating;
+    const bool cold=idle && adlnBeginClockGuard(guard);
+    evidence[14]=idle;evidence[15]=cold;
+    if(cold) {
+        result=Display13Clock::set(clockIO,nativeHz,{true,true,0},display13ClockVariant());
+        if(result.status==Display13Clock::ChangeStatus::Complete)adlnInvalidateWM();
+    }
+    adlnEndClockGuard(guard,result.status==Display13Clock::ChangeStatus::Complete || !result.writes);
+}
+
 // A shared crawl needs real WM certificates for every active native pipe.
 // Never wait for the controller gate or a peer FB mutex while a caller may
 // already own its own FB mutex. Single-output retains its established path.
@@ -9270,12 +10282,12 @@ void XE::adlnSetDualClock(IOService *controller,uint64_t nativeHz) {
         !c.bridge.state.faulted && !c.clockFaulted && !c.watermarkFaulted &&
         Display13Power::objectAssociations(c.power,0x80,controller,0xC60);
     Display13FBClockIO clockIO {c.map};
-    auto current=valid ? Display13Clock::read(clockIO) : Display13Clock::Readout {};
+    auto current=valid ? Display13Clock::read(clockIO,display13ClockVariant()) : Display13Clock::Readout {};
     evidence[2]=current.nativeHz();
     // Core independently re-reads the actual clock for an unchanged request.
     // No synthetic unchanged success, gate or peer-lock dependency is added.
     if(valid && current.status==Display13Clock::Status::Complete && current.nativeHz()==nativeHz)
-        result=Display13Clock::set(clockIO,nativeHz,{false,false,0});
+        result=Display13Clock::set(clockIO,nativeHz,{false,false,0},display13ClockVariant());
     else {
         auto measure=[&](uint32_t &mask) {
             Display13FBPowerIO io {c.map};const auto wells=io.read(Display13Power::Driver);mask=0;
@@ -9288,79 +10300,83 @@ void XE::adlnSetDualClock(IOService *controller,uint64_t nativeHz) {
             return true;
         };
         bool ready=valid && measure(active);evidence[3]=active;
-        loop=c.workLoop;
-        evidence[5]=ready && loop && Display13FBMemory::field<IOWorkLoop *>(controller,0xE00)==loop;
-        evidence[6]=callbackXE->adlnWorkLoopInGate && callbackXE->adlnWorkLoopTryClose && callbackXE->adlnWorkLoopOpen;
-        ready=ready && evidence[5] && evidence[6];
-        if(ready) {
-            evidence[7]=reinterpret_cast<bool (*)(const IOWorkLoop *)>(callbackXE->adlnWorkLoopInGate)(loop);
-            if(!evidence[7]) {
-                ready=reinterpret_cast<bool (*)(IOWorkLoop *)>(callbackXE->adlnWorkLoopTryClose)(loop);
-                if(ready) {acquired=loop;evidence[8]=1;}
-            }
-        }
-        if(ready)for(unsigned p=0;p<3;++p)if(active&(1U<<p)) {
-            auto fb=c.pipe[p].memoryFramebuffer;
-            if(!fb || fb->getMetaClass()->getClassSize()<0x4B90) {ready=false;break;}
-            for(unsigned q=0;q<p;++q)if(frames[q]==fb)ready=false;
-            if(!ready)break;
-            frames[p]=fb;fb->retain();mutexes[p]=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);
-            if(!mutexes[p]) {ready=false;break;}
-        }
-        IOLockUnlock(c.lock);
-        if(ready)for(unsigned p=0;p<3;++p)if(frames[p]) {
-            // TryLock also increments a caller-owned recursive mutex; balance
-            // only these successful invocations, never caller ownership.
-            locked[p]=IORecursiveLockTryLock(mutexes[p]);
-            if(!locked[p]) {ready=false;break;}
-            evidence[9]|=1U<<p;
-        }
-        IOLockLock(c.lock);
-        uint32_t actual=0;
-        ready=ready && controller==c.controller && loop==c.workLoop &&
-            Display13FBMemory::field<IOWorkLoop *>(controller,0xE00)==loop && measure(actual) && actual==active;
-        evidence[4]=actual;
-        if(ready) {
-            TGLFBBinding::PublishedPath paths[3];uintptr_t owners[3];
-            for(unsigned p=0;p<3;++p) {paths[p]=c.pipe[p].powerPath;owners[p]=reinterpret_cast<uintptr_t>(c.pipe[p].memoryFramebuffer);}
-            const auto map=TGLFBBinding::powerPipes(paths,owners,callbackXE->adlnOutputWiring.selected());
-            uint32_t published=0;for(unsigned d=0;d<7;++d)if(map.known&(1U<<d))published|=map.mask[d];
-            ready=map.valid && !(active&~published);
-            for(unsigned p=0;p<3 && ready;++p)if(active&(1U<<p)) {
-                auto fb=frames[p];auto path=Display13FBMemory::singlePath<OSObject *>(fb);
-                const auto binding=adlnInspectPathBinding(fb,path,callbackXE->adlnPlatform,callbackXE->adlnOutputWiring);
-                ready=fb==c.pipe[p].memoryFramebuffer && !c.pipe[p].destroyingPath &&
-                    TGLFBBinding::publish(paths[p],reinterpret_cast<uintptr_t>(fb),reinterpret_cast<uintptr_t>(path),binding,p);
-            }
-        }
-        const auto now=ready ? Display13Clock::read(clockIO) : Display13Clock::Readout {};
-        ready=ready && now.status==current.status && now.nativeHz()==current.nativeHz() &&
-            !c.bridge.state.faulted && !c.clockFaulted && !c.watermarkFaulted;
-        evidence[10]=ready;
-        Display13FBClockGuard guard;
-        if(ready) {
-            const bool idle=!Display13WM::busyPipes(c.pipe) && !c.dbuf.updating;
-            evidence[14]=idle;
-            const bool cold=idle && !active && adlnBeginClockGuard(guard);evidence[15]=cold;
-            const bool certified=idle && !c.dbuf.unretired && !c.dbuf.faulted &&
-                current.status==Display13Clock::Status::Complete && Display13WM::clockConsumersReady(c.pipe,active,current.nativeHz());
-            evidence[11]=certified;
-            if(certified)for(unsigned p=0;p<3;++p)if(active&(1U<<p)) {
-                before[p]=adlnVerifyWMLatch(frames[p],current.nativeHz(),nativeHz);
-                if(before[p].status==Display13WM::Status::Complete)evidence[12]|=1U<<p;
-            }
-            const bool activeReady=active && evidence[12]==active;
-            if(activeReady)for(unsigned p=0;p<3;++p)if(active&(1U<<p))c.pipe[p].watermarkClockHz=0;
-            result=Display13Clock::set(clockIO,nativeHz,{c.bridge.bootAdopted && (active || cold),idle && (cold || activeReady),active});
-            if(cold && result.status==Display13Clock::ChangeStatus::Complete)adlnInvalidateWM();
-            if(activeReady && result.status==Display13Clock::ChangeStatus::Complete) {
-                for(unsigned p=0;p<3;++p)if(active&(1U<<p)) {
-                    after[p]=adlnVerifyWMLatch(frames[p],result.after.nativeHz(),nativeHz);c.pipe[p].wmLatch=after[p];
-                    if(after[p].status==Display13WM::Status::Complete) {c.pipe[p].watermarkClockHz=result.after.nativeHz();evidence[13]|=1U<<p;}
+        if(ready && !active) {
+            adlnSetColdClock(clockIO,nativeHz,result,evidence);
+        } else {
+            loop=c.workLoop;
+            evidence[5]=ready && loop && Display13FBMemory::field<IOWorkLoop *>(controller,0xE00)==loop;
+            evidence[6]=callbackXE->adlnWorkLoopInGate && callbackXE->adlnWorkLoopTryClose && callbackXE->adlnWorkLoopOpen;
+            ready=ready && evidence[5] && evidence[6];
+            if(ready) {
+                evidence[7]=reinterpret_cast<bool (*)(const IOWorkLoop *)>(callbackXE->adlnWorkLoopInGate)(loop);
+                if(!evidence[7]) {
+                    ready=reinterpret_cast<bool (*)(IOWorkLoop *)>(callbackXE->adlnWorkLoopTryClose)(loop);
+                    if(ready) {acquired=loop;evidence[8]=1;}
                 }
-                if(evidence[13]!=active) {adlnFault(c.watermarkFaulted,__LINE__);result.status=Display13Clock::ChangeStatus::ReadbackMismatch;}
             }
-            adlnEndClockGuard(guard,result.status==Display13Clock::ChangeStatus::Complete || !result.writes);
+            if(ready)for(unsigned p=0;p<3;++p)if(active&(1U<<p)) {
+                auto fb=c.pipe[p].memoryFramebuffer;
+                if(!fb || fb->getMetaClass()->getClassSize()<0x4B90) {ready=false;break;}
+                for(unsigned q=0;q<p;++q)if(frames[q]==fb)ready=false;
+                if(!ready)break;
+                frames[p]=fb;fb->retain();mutexes[p]=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);
+                if(!mutexes[p]) {ready=false;break;}
+            }
+            IOLockUnlock(c.lock);
+            if(ready)for(unsigned p=0;p<3;++p)if(frames[p]) {
+                // TryLock also increments a caller-owned recursive mutex; balance
+                // only these successful invocations, never caller ownership.
+                locked[p]=IORecursiveLockTryLock(mutexes[p]);
+                if(!locked[p]) {ready=false;break;}
+                evidence[9]|=1U<<p;
+            }
+            IOLockLock(c.lock);
+            uint32_t actual=0;
+            ready=ready && controller==c.controller && loop==c.workLoop &&
+                Display13FBMemory::field<IOWorkLoop *>(controller,0xE00)==loop && measure(actual) && actual==active;
+            evidence[4]=actual;
+            if(ready) {
+                TGLFBBinding::PublishedPath paths[3];uintptr_t owners[3];
+                for(unsigned p=0;p<3;++p) {paths[p]=c.pipe[p].powerPath;owners[p]=reinterpret_cast<uintptr_t>(c.pipe[p].memoryFramebuffer);}
+                const auto map=TGLFBBinding::powerPipes(paths,owners,callbackXE->adlnOutputWiring.selected());
+                uint32_t published=0;for(unsigned d=0;d<7;++d)if(map.known&(1U<<d))published|=map.mask[d];
+                ready=map.valid && !(active&~published);
+                for(unsigned p=0;p<3 && ready;++p)if(active&(1U<<p)) {
+                    auto fb=frames[p];auto path=Display13FBMemory::singlePath<OSObject *>(fb);
+                    const auto binding=adlnInspectPathBinding(fb,path,callbackXE->adlnPlatform,callbackXE->adlnOutputWiring);
+                    ready=fb==c.pipe[p].memoryFramebuffer && !c.pipe[p].destroyingPath &&
+                        TGLFBBinding::publish(paths[p],reinterpret_cast<uintptr_t>(fb),reinterpret_cast<uintptr_t>(path),binding,p);
+                }
+            }
+            const auto now=ready ? Display13Clock::read(clockIO,display13ClockVariant()) : Display13Clock::Readout {};
+            ready=ready && now.status==current.status && now.nativeHz()==current.nativeHz() &&
+                !c.bridge.state.faulted && !c.clockFaulted && !c.watermarkFaulted;
+            evidence[10]=ready;
+            Display13FBClockGuard guard;
+            if(ready) {
+                const bool idle=!Display13WM::busyPipes(c.pipe) && !c.dbuf.updating;
+                evidence[14]=idle;
+                const bool cold=idle && !active && adlnBeginClockGuard(guard);evidence[15]=cold;
+                const bool certified=idle && !c.dbuf.unretired && !c.dbuf.faulted &&
+                    current.status==Display13Clock::Status::Complete && Display13WM::clockConsumersReady(c.pipe,active,current.nativeHz());
+                evidence[11]=certified;
+                if(certified)for(unsigned p=0;p<3;++p)if(active&(1U<<p)) {
+                    before[p]=adlnVerifyWMLatch(frames[p],current.nativeHz(),nativeHz);
+                    if(before[p].status==Display13WM::Status::Complete)evidence[12]|=1U<<p;
+                }
+                const bool activeReady=active && evidence[12]==active;
+                if(activeReady)for(unsigned p=0;p<3;++p)if(active&(1U<<p))c.pipe[p].watermarkClockHz=0;
+                result=Display13Clock::set(clockIO,nativeHz,{c.bridge.bootAdopted && (active || cold),idle && (cold || activeReady),active},display13ClockVariant());
+                if(cold && result.status==Display13Clock::ChangeStatus::Complete)adlnInvalidateWM();
+                if(activeReady && result.status==Display13Clock::ChangeStatus::Complete) {
+                    for(unsigned p=0;p<3;++p)if(active&(1U<<p)) {
+                        after[p]=adlnVerifyWMLatch(frames[p],result.after.nativeHz(),nativeHz);c.pipe[p].wmLatch=after[p];
+                        if(after[p].status==Display13WM::Status::Complete) {c.pipe[p].watermarkClockHz=result.after.nativeHz();evidence[13]|=1U<<p;}
+                    }
+                    if(evidence[13]!=active) {adlnFault(c.watermarkFaulted,__LINE__);result.status=Display13Clock::ChangeStatus::ReadbackMismatch;}
+                }
+                adlnEndClockGuard(guard,result.status==Display13Clock::ChangeStatus::Complete || !result.writes);
+            }
         }
     }
     if(result.status==Display13Clock::ChangeStatus::Complete) {
@@ -9390,7 +10406,7 @@ void XE::wrapAlderLakeNClockDisable(IOService *controller) {
 		!c.bridge.state.faulted && !c.clockFaulted && !Display13WM::busyPipes(c.pipe) && !c.dbuf.updating) {
 		Display13FBClockGuard guard;
 		if(adlnBeginClockGuard(guard)) {
-			Display13FBClockIO io {c.map};result=Display13Clock::stop(io,{true,false,0});
+			Display13FBClockIO io {c.map};result=Display13Clock::stop(io,{true,false,0},display13ClockVariant());
 			if(result.status==Display13Clock::ChangeStatus::Complete) {
 				if(result.before.nativeHz())c.resumeClockHz=result.before.nativeHz();
 				c.clock=result.after;c.clockStopped=true;adlnInvalidateWM();
@@ -9407,10 +10423,10 @@ uint64_t XE::wrapAlderLakeNClockCalculate(IOService *controller,uint64_t minimum
 	uint64_t selected=0,record[5] {};IOLockLock(c.lock);
 	if(callbackXE->display13FBLifecycleHooksReady && callbackXE->adlnHasExternalDisplay && controller==c.controller &&
 		c.bridge.begun && !c.bridge.state.faulted && !c.clockFaulted) {
-		Display13FBClockIO io {c.map};const auto clock=Display13Clock::read(io);
+		Display13FBClockIO io {c.map};const auto clock=Display13Clock::read(io,display13ClockVariant());
 		if(clock.status==Display13Clock::Status::Complete || (c.clockStopped && clock.status==Display13Clock::Status::Disabled)) {
 			const bool external=reinterpret_cast<bool (*)(IOService *)>(callbackXE->adlnHasExternalDisplay)(controller);
-			selected=Display13Clock::select(clock.refKHz,minimumHz,external);
+			selected=Display13Clock::select(clock.refKHz,minimumHz,external,display13ClockVariant());
 			record[3]=external;record[4]=clock.refKHz;
 			if(selected)*reinterpret_cast<uint64_t *>(reinterpret_cast<uint8_t *>(controller)+0xEA0)=selected;
 		}
@@ -9478,12 +10494,13 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 		{fb,fb ? fb->getMetaClass()->getClassSize() : 0},
 		{path,path ? path->getMetaClass()->getClassSize() : 0},
 		{plane,plane ? plane->getMetaClass()->getClassSize() : 0},
-		{port,port ? port->getMetaClass()->getClassSize() : 0},display13FBExpectedOwner(controller)
+		{port,port ? port->getMetaClass()->getClassSize() : 0},display13FBExpectedOwner(controller),dsiLogicalSurface(fb)
 	};
 	const auto binding=TGLFBBinding::inspect(objects,callbackXE->adlnPlatform,callbackXE->adlnOutputWiring);
 	uint64_t bindingRecord[] {1,static_cast<uint32_t>(binding.status),binding.framebuffer,binding.pipe,binding.ddi,binding.plane,
 		binding.status==TGLFBBinding::Status::Complete ? Display13FBMemory::allocatedSlot(controller,fb) : UINT32_MAX};
 	const auto pipe=binding.status==TGLFBBinding::Status::Complete ? binding.pipe : UINT32_MAX;
+	if(dsiSharedWriterStopped(fb,pipe)) {IOLockUnlock(c.lock);return;}
 	const auto bank=pipe<3 ? 0x1000*pipe : 0U;
 	// Use the real path's pipe and a unique published memory owner. Neither
 	// framebuffer index, physical DDI nor aperture slot selects a WM bank.
@@ -9519,11 +10536,12 @@ void XE::adlnWMSetup(OSObject *plane,OSObject *path,bool cursor) {
 		inputs[14]=wells;inputs[15]=rangeRaw;inputs[16]=ctl;inputs[17]=ipc;inputs[18]=cursorMode;
 		inputs[19]=width;inputs[20]=htotal;inputs[21]=rgbSupported;inputs[22]=powered;
 		inputs[23]=Display13FBMemory::field<uint32_t>(plane,0x10C);
+		// Native cursor changes prepare watermarks for FB +0x4278 before
+		// writing the new CURCNTR. The live register can still describe the
+		// previous size here. Validate the requested size now; latch() checks
+		// the applied control against the prepared plan after the update.
 		if(powered && rangeRaw!=UINT32_MAX && Display13DBUF::valid(range) && rgbSupported && ipc!=UINT32_MAX &&
-			// -wex-adlp-edp: on a cursor resize (HiDPI scaled modes) CUR_CTL still
-			// holds the previous size until native programs it after this plan.
-			(!cursor || Display13WM::cursorMatches(cursorMode,width,true) ||
-			 (callbackXE->display13PanelDP && Display13WM::cursorMatches(0,width,true))) &&
+			(!cursor || Display13WM::cursorWidthSupported(width)) &&
 			!(Display13DBUF::slices(range)&~Display13DBUF::allowed(c.dbuf,pipe)) &&
 			(cursor || !Display13DBUF::overlap(range,c.dbuf.pipe[pipe].cursor))) {
 			// Audited native pixel/scaling calculation is CPU-only. Preserve its
@@ -9589,9 +10607,11 @@ static uint64_t display13LineTimePixel(bool panel,IOService *fb,OSObject *path,u
 	if(Display13FBMemory::field<uint8_t>(fb,0x425c))base*=2;
 	return base && base<=adjusted ? base : adjusted;
 }
+
 void XE::wrapAlderLakeNPipeWMSetup(IOService *controller,IOService *fb,OSObject *path,void *params) {
 	auto &c=display13FBPower;if(!c.lock)return;
 	uint64_t record[8] {};IOLockLock(c.lock);
+	if(dsiSharedWriterStopped(fb,Display13FBMemory::boundPipe(c.pipe,fb))) {IOLockUnlock(c.lock);return;}
 	const bool associated=callbackXE->display13FBWatermarkHooksReady && controller==c.controller && fb && path &&
 		controller->getMetaClass()->getClassSize()>=0x1C20 && fb->getMetaClass()->getClassSize()>=0x4B90 &&
 		path->getMetaClass()->getClassSize()>=0x3730 && Display13FBMemory::field<void *>(fb,0x1D0)==controller &&
@@ -9636,7 +10656,17 @@ static bool adlnWriterMappingBound() {
 			native->getPhysicalAddress(),native->getLength(),c.map->getPhysicalAddress(),c.map->getLength());
 }
 
+
+
 void XE::wrapAlderLakeNDisableDisplay(IOService *controller,IOService *fb,OSObject *path,uint8_t mode) {
+	if(callbackXE->adlnOutputWiring.dsi && dsiLifecycleTarget(fb,path)) {
+        const bool stopped=callbackXE->quiesceDSIPath(controller,fb,path);
+        // Failed stops retain resources. Successful GOP-only stops can now
+        // reach the qualified PG/path/timing disposal at the native free entry.
+        auto &c=display13FBPower;
+        if(!stopped && c.lock){IOLockLock(c.lock);adlnFault(c.memoryFaulted,__LINE__);IOLockUnlock(c.lock);}
+		return;
+	}
 	auto &c=display13FBPower;Display13Cursor::Result result;bool selected=false;unsigned pipe=UINT32_MAX;
 	if(c.lock && controller==c.controller && fb && fb->getMetaClass()->getClassSize()>=0x4B90 && path && path->getMetaClass()->getClassSize()>=0x3730) {
 		IOLockLock(c.lock);
@@ -9654,7 +10684,7 @@ void XE::wrapAlderLakeNDisableDisplay(IOService *controller,IOService *fb,OSObje
 				void write(uint32_t r,uint32_t v) {if(r==0x70080+bank || r==0x70088+bank || r==0x70084+bank)*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+r)=v;}
 				void delayUs(unsigned us) {IOSleep(us/1000);}
 			} io {c.map,pipe*0x1000};
-			result=Display13Cursor::stop(io,pipe);
+			result=Display13Cursor::stop(io,pipe,c.transcoders);
 			if(result.status==Display13Cursor::Status::Complete) {
 				// Keep the donor's visible/control cache consistent with the stopped cursor.
 				*reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(path)+0x170)=0;
@@ -9684,6 +10714,7 @@ void XE::adlnWMEnable(OSObject *plane,bool arm,bool cursor) {
 	uint64_t record[16] {},inputs[24] {};Display13WM::Program r;uint32_t surface=0,queueIndex=0;bool queued=false;
 	IOLockLock(c.lock);
 	const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
+	if(dsiSharedWriterStopped(fb,pipe)) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);return;}
 	if(pipe>=3) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);return;}
 	const auto bank=0x1000*pipe;
 	const auto &p=c.pipe[pipe].wm[cursor ? 1 : 0];
@@ -9795,7 +10826,7 @@ Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_
 		result.status=Display13WM::Status::Conflict;return result;
 	}
 	const bool cursor=readout.read(0x70080+bank)&63;
-	const auto conf=readout.read(0x70008+bank);
+	const auto conf=Display13Transcoder::control(readout,pipe,c.transcoders);
 	if(conf==UINT32_MAX) {result.status=Display13WM::Status::Readback;return result;}
 	// Cursor setup may follow primary arm. Keep old slices and pending bits
 	// until every active consumer has actually been programmed.
@@ -9805,7 +10836,7 @@ Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_
 		IOMemoryMap *map;
 		bool readable(uint32_t reg) const {return map && map->getLength()==0x1000000 && map->getVirtualAddress() && !(reg&3) && reg<=0xFFFFFC;}
 		uint32_t read(uint32_t reg) const {return *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+reg);}
-		uint64_t nativeClockHz() {Display13FBClockIO clockIO {map};return Display13Clock::read(clockIO).nativeHz();}
+		uint64_t nativeClockHz() {Display13FBClockIO clockIO {map};return Display13Clock::read(clockIO,display13ClockVariant()).nativeHz();}
 		uint64_t nowUs() {uint64_t t=0,ns=0;clock_get_uptime(&t);absolutetime_to_nanoseconds(t,&ns);return ns/1000;}
 		void delayUs(unsigned us) {IOSleep(us/1000);}
 	} io {c.map};
@@ -9817,7 +10848,7 @@ Display13WM::Latch XE::adlnVerifyWMLatch(IOService *fb,uint64_t nativeHz,uint64_
 	const Display13WM::Snapshot expected {
 		&c.pipe[pipe].wm[0],&c.pipe[pipe].wm[1],primaryRaw,cursorRaw,
 		c.pipe[pipe].wmSurface[0],c.pipe[pipe].wmSurface[1],readout.read(0x45004),nativeHz,c.pipe[pipe].wm0Only[0],cursor,
-		Display13WM::pipeLineTime(c.pipe[pipe].wm[0].htotal,pipePixel),pipePixel,pipe
+		Display13WM::pipeLineTime(c.pipe[pipe].wm[0].htotal,pipePixel),pipePixel,pipe,c.transcoders
 	};
 	if(!Display13WM::clockFits(expected,targetHz)) {result.status=Display13WM::Status::Input;return result;}
 	return Display13WM::latch(io,expected);
@@ -9874,6 +10905,22 @@ static bool adlnObserveScanoutPixels(unsigned pipe,uint64_t (&q)[88]) {
 }
 
 void XE::wrapDisplay13WMArmUpdate(IOService *fb) {
+    if(!callbackXE->adlnOutputWiring.dsi){display13WMArmUpdate(fb);return;}
+    if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return;
+    {
+        DSIModeScope scope(fb);if(!scope.lock)return;
+        if(dsiLifecycleTarget(fb,Display13FBMemory::singlePath<OSObject *>(fb))) {
+            // armUpdate flushes native packets even without pending WM work.
+            // Keep FB serialization from admission through flush/sendPush.
+            if(dsiNativeUpdateAllowed(fb))display13WMArmUpdate(fb);
+            return;
+        }
+    }
+    // Preserve the original external body's locking and callback boundaries.
+    display13WMArmUpdate(fb);
+}
+
+void XE::display13WMArmUpdate(IOService *fb) {
 	auto &c=display13FBPower;bool owner=false;
 	const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
 	Display13WM::TriggerSurfaces intent;OSObject *path=nullptr;uint32_t packetCount=0;
@@ -9949,7 +10996,7 @@ void XE::wrapDisplay13WMArmUpdate(IOService *fb) {
 		if(observations[pipe]<32 && c.engineEnabled && c.map && adlnWriterMappingBound()) {
 			Display13FBDBUFIO io {c.map};const auto wells=io.read(0x45404);
 			if(Display13FBIRQ::powered(wells,pipe)) {
-				const uint32_t regs[] {0x70180,0x701CC,0x70188,0x70190,0x7019C,0x701AC,
+				static constexpr uint32_t regs[] {0x70180,0x701CC,0x70188,0x70190,0x7019C,0x701AC,
 					0x701A4,0x70008,0x70040,0x4A480,0x49028,0x49010,0x49014,
 					0x49018,0x4901C,0x49020,0x49024,0x49050,0x49054,0x49058,
 					0x4905C,0x49060,0x49064,0x70080,0x70084,0x700AC,
@@ -9986,7 +11033,7 @@ void XE::wrapDisplay13WMArmUpdate(IOService *fb) {
 	uint64_t record[16] {};IOLockLock(c.lock);
 	Display13WM::Latch result;Display13DBUF::Status retired=Display13DBUF::Status::Unavailable;
 	const auto pending=c.pipe[pipe].wmPending,old=c.dbuf.unretired;
-	Display13FBClockIO clockIO {c.map};const auto actualHz=Display13Clock::read(clockIO).nativeHz();
+	Display13FBClockIO clockIO {c.map};const auto actualHz=Display13Clock::read(clockIO,display13ClockVariant()).nativeHz();
 	trigger[9]=path ? Display13FBMemory::field<uint32_t>(path,0x35F0) : UINT32_MAX;
 	if(intent.valid && !trigger[9])result=adlnVerifyWMLatch(fb,actualHz,actualHz);
 	else result.status=Display13WM::Status::Conflict;
@@ -9998,6 +11045,17 @@ void XE::wrapDisplay13WMArmUpdate(IOService *fb) {
 		if(retired==Display13DBUF::Status::Complete) {c.pipe[pipe].watermarkClockHz=actualHz;c.pipe[pipe].wmPending=0;}
 		else result.status=Display13WM::Status::Conflict;
 	}
+    // A cold DSI restart can pause the frame counter during the first
+    // native flip. Keep both DDB allocations pinned for the next real flush.
+    // No clock qualification or retirement is granted until a frame advances.
+    if(pipe==0 && callbackXE->dsiFirstWakeLatch && c.transcoders.dsi0Pipe==0) {
+        if(result.status==Display13WM::Status::CommitTimeout &&
+           result.check==Display13WM::LatchCheck::Registers && result.frameAfter==result.frameBefore) {
+            result.status=Display13WM::Status::Unavailable;
+            result.check=Display13WM::LatchCheck::AwaitingFlip;
+            callbackXE->dsiFirstWakeLatch=false;
+        } else if(result.status==Display13WM::Status::Complete)callbackXE->dsiFirstWakeLatch=false;
+    }
 	c.pipe[pipe].wmLatch=result;c.pipe[pipe].wmCommitting=false;
 	if(result.status!=Display13WM::Status::Complete && result.status!=Display13WM::Status::Unavailable)adlnFault(c.watermarkFaulted,__LINE__);
 	record[0]=1;record[1]=static_cast<uint32_t>(result.status);record[2]=pending;record[3]=c.pipe[pipe].wmPending;
@@ -10010,6 +11068,43 @@ void XE::wrapDisplay13WMArmUpdate(IOService *fb) {
 			result.pipeControl,result.planeControl,result.cursorControl,result.checkRegister,result.checkValue,
 			result.clockHz,actualHz,result.frameBefore,result.frameAfter,result.lastReg,result.expected,result.observed};
 		adlnPublishMemory("N97FBWMLatchFailure",pipe,proof,sizeof(proof),true);
+		// Retain the software source/destination geometry with the first
+		// failed latch. OS orientation is independent of DSI wire timing;
+		// distinguish a native scaling request from a link/stride mismatch.
+		auto &geometry=c.wmGeometryScratch;bzero(geometry,sizeof(geometry));
+        geometry[0]=3;geometry[1]=pipe;geometry[2]=c.pipe[pipe].wm[0].width;geometry[3]=c.pipe[pipe].wm[0].height;
+        geometry[4]=c.pipe[pipe].wm[0].htotal;geometry[5]=c.pipe[pipe].wm[0].pixelHz;geometry[6]=actualHz;
+		static constexpr unsigned fbOffsets[]={0x430C,0x4310,0x4314,0x4320,0x4324,0x4328,0x432C,0x4334,0x4338};
+		for(unsigned i=0;i<arrsize(fbOffsets);++i)geometry[7+i]=Display13FBMemory::field<uint32_t>(fb,fbOffsets[i]);
+		if(path && path->getMetaClass()->getClassSize()>=0x3730) {
+			static constexpr unsigned pathOffsets[]={0xF8,0xFC,0x108,0x10C,0x138,0x144};
+			for(unsigned i=0;i<arrsize(pathOffsets);++i)geometry[16+i]=Display13FBMemory::field<uint32_t>(path,pathOffsets[i]);
+			auto plane=Display13FBMemory::field<OSObject *>(path,0x32C8);
+			auto scaler=Display13FBMemory::field<OSObject *>(path,0x32C0);
+			if(plane && plane->getMetaClass()->getClassSize()>=0x1C8) {
+				static constexpr unsigned planeOffsets[]={0x100,0x104,0x108,0x10C,0x110,0x114,0x118,0x11C,0x120,0x124};
+				for(unsigned i=0;i<arrsize(planeOffsets);++i)geometry[22+i]=Display13FBMemory::field<uint32_t>(plane,planeOffsets[i]);
+                auto planeScaler=Display13FBMemory::field<OSObject *>(plane,0x88);
+                if(planeScaler && planeScaler->getMetaClass()->getClassSize()>=0x50) {
+                    geometry[46]=Display13FBMemory::field<uint32_t>(planeScaler,0x44);
+                    geometry[47]=Display13FBMemory::field<uint32_t>(planeScaler,0x4C);
+                }
+			}
+			if(scaler && scaler->getMetaClass()->getClassSize()>=0x58)
+				for(unsigned i=0;i<6;++i)geometry[32+i]=Display13FBMemory::field<uint32_t>(scaler,0x40+4*i);
+		}
+		Display13FBDBUFIO geometryIO {c.map};
+		if(Display13FBIRQ::powered(geometryIO.read(0x45404),pipe)) {
+			static constexpr unsigned registers[]={0x70180,0x70188,0x7018C,0x70190,0x7019C,0x701A4,0x701AC,0x6001C};
+			for(unsigned i=0;i<arrsize(registers);++i)geometry[38+i]=geometryIO.read(registers[i]+0x1000*pipe);
+		}
+		if(dsiModeTarget(fb) && dsiPendingTarget(fb) && dsiPendingBacking.pipe &&
+		   dsiPendingBacking.pipe->getMetaClass()->getClassSize()>=0x12DC) {
+			static constexpr unsigned offsets[]={0x1264,0x1268,0x128C,0x1290,0x1294,0x12D8};
+			for(unsigned i=0;i<arrsize(offsets);++i)
+				geometry[48+i]=Display13FBMemory::field<uint32_t>(dsiPendingBacking.pipe,offsets[i]);
+		}
+		adlnPublishMemory("N97FBWMGeometryFailure",pipe,geometry,sizeof(geometry),true);
 		uint64_t cursor[8] {1,pipe};Display13FBDBUFIO readout {c.map};
 		if(Display13FBIRQ::powered(readout.read(0x45404),pipe)) {
 			cursor[2]=readout.read(0x70080+0x1000*pipe);
@@ -10037,10 +11132,10 @@ void XE::wrapDisplay13WMArmUpdate(IOService *fb) {
 	snprintf(property,sizeof(property),"N97FBPipe%uWMLatch",pipe);root->setProperty(property,record,sizeof(record));
 }
 
-void XE::wrapAlderLakeNEngineEnable(void *power) {
+bool XE::enableDisplay13EngineLocked(void *power) {
 	auto &c=display13FBPower;
-	if(!c.lock || power!=c.power || !c.controller)return;
-	uint64_t record[32] {};IOLockLock(c.lock);
+	if(!c.lock || power!=c.power || !c.controller)return false;
+	uint64_t record[32] {};
 	Display13Power::Result acquired;
 	if(callbackXE->display13FBEngineEnableHookReady && c.bridge.begun && !c.bridge.state.faulted &&
 		!c.bridge.state.suspended && !c.clockFaulted && Display13Power::objectAssociations(power,0x80,c.controller,0x1C20)) {
@@ -10048,26 +11143,27 @@ void XE::wrapAlderLakeNEngineEnable(void *power) {
 		else {Display13FBPowerIO io {c.map};acquired=Display13Power::acquire(io,c.bridge.state,c.engine,Display13Power::bit(Display13Power::Domain::PW1));}
 	}
 	c.writes+=acquired.writes;
-	Display13FBClockIO clockIO {c.map};auto clock=Display13Clock::read(clockIO);
-	if(clock.status==Display13Clock::Status::Disabled && c.clockStopped && c.resumeClockHz &&
+	Display13FBClockIO clockIO {c.map};auto clock=Display13Clock::read(clockIO,display13ClockVariant());
+    bool clockReady=!c.restorePending;
+	if((c.restorePending || (clock.status==Display13Clock::Status::Disabled && c.clockStopped)) && c.resumeClockHz &&
 		!c.bridge.state.faulted && !c.bridge.state.suspended && !c.clockFaulted && !c.dbuf.updating &&
 		!Display13WM::busyPipes(c.pipe)) {
 		Display13FBClockGuard guard;
 		if(adlnBeginClockGuard(guard)) {
-			const auto changed=Display13Clock::set(clockIO,c.resumeClockHz,{true,true,0});
+			const auto changed=Display13Clock::set(clockIO,c.resumeClockHz,{true,true,0},display13ClockVariant());
 			if(changed.status==Display13Clock::ChangeStatus::Complete) {
-				clock=changed.after;c.clockStopped=false;adlnInvalidateWM();
+				clock=changed.after;clockReady=true;c.clockStopped=false;adlnInvalidateWM();
 				*reinterpret_cast<uint64_t *>(reinterpret_cast<uint8_t *>(c.controller)+0xE98)=clock.nativeHz();
-			} else adlnFault(c.clockFaulted,__LINE__);
+			} else if(changed.writes)adlnFault(c.clockFaulted,__LINE__);
 			adlnEndClockGuard(guard,changed.status==Display13Clock::ChangeStatus::Complete || !changed.writes);
-		} else adlnFault(c.clockFaulted,__LINE__);
+		}
 	}
 	Display13DBUF::Status status=Display13DBUF::Status::Unavailable;
 	if(callbackXE->display13FBEngineEnableHookReady && c.bridge.begun && !c.bridge.state.faulted &&
-		!c.bridge.state.suspended && acquired.status==Display13Power::Status::Complete && !c.clockFaulted && clock.status==Display13Clock::Status::Complete &&
+		!c.bridge.state.suspended && acquired.status==Display13Power::Status::Complete && clockReady && !c.clockFaulted && clock.status==Display13Clock::Status::Complete &&
 		Display13Power::objectAssociations(power,0x80,c.controller,0x1C20)) {
 		Display13FBDBUFIO io {c.map};
-		status=Display13DBUF::begin(io,c.dbuf,__builtin_popcount(callbackXE->adlnOutputWiring.selected())>=3 ? 7U : 0U);
+		status=Display13DBUF::begin(io,c.dbuf,__builtin_popcount(callbackXE->adlnOutputWiring.selected())>=3 ? 7U : 0U,c.transcoders);
 		if(status==Display13DBUF::Status::Complete) {
 			if(acquired.status==Display13Power::Status::Complete)status=Display13DBUF::resumeEngine(io,c.dbuf);
 			else status=Display13DBUF::Status::Power;
@@ -10079,8 +11175,8 @@ void XE::wrapAlderLakeNEngineEnable(void *power) {
     // binding here, then publish only the native VA for the nonblocking writer.
     const auto writerBase=c.engineEnabled && adlnWriterMappingBound() ? Display13FBMemory::field<uintptr_t>(c.access,0x50) : 0;
     __atomic_store_n(&c.arbitrationWriterBase,writerBase,__ATOMIC_RELEASE);
-	if(c.engineEnabled) {c.clock=clock;c.resumeClockHz=clock.nativeHz();}
-	if(!c.engineEnabled)adlnFault(c.bridge.state.faulted,__LINE__);
+	if(c.engineEnabled) {c.clock=clock;c.resumeClockHz=clock.nativeHz();c.clockStopped=false;}
+	if(!c.engineEnabled && (c.clockFaulted || c.dbuf.faulted))adlnFault(c.bridge.state.faulted,__LINE__);
 	auto &d=c.dbuf;
 	record[0]=1;record[1]=static_cast<uint32_t>(status);record[2]=c.engineEnabled;record[3]=c.engine.domains;
 	record[4]=clock.nativeHz();record[5]=d.begun;record[6]=d.faulted;record[7]=d.mbus;record[8]=d.joined;
@@ -10089,13 +11185,22 @@ void XE::wrapAlderLakeNEngineEnable(void *power) {
 	for(unsigned i=0;i<4;++i) {record[17+i]=d.initial[i];record[21+i]=d.raw[i];}
     record[25]=writerBase!=0;
 	record[26]=d.selected;record[27]=static_cast<uint32_t>(acquired.status);record[28]=static_cast<uint32_t>(clock.status);
-	IOLockUnlock(c.lock);
 	auto root=IORegistryEntry::getRegistryRoot();root->setProperty("N97FBEngine",record,sizeof(record));
 	if(!record[26] && !root->getProperty("N97FBEngineFirstEmptyResume"))
 		root->setProperty("N97FBEngineFirstEmptyResume",record,sizeof(record));
+	return c.engineEnabled;
+}
+
+void XE::wrapAlderLakeNEngineEnable(void *power) {
+	auto &c=display13FBPower;if(!c.lock)return;
+	IOLockLock(c.lock);enableDisplay13EngineLocked(power);IOLockUnlock(c.lock);
 }
 
 void XE::wrapAlderLakeNEngineDisable(void *power) {
+    stopDisplay13Engine(power,false);
+}
+
+void XE::stopDisplay13Engine(void *power,bool systemSuspend) {
 	auto &c=display13FBPower;if(!c.lock || power!=c.power || !c.controller)return;
 	uint64_t record[12] {},hotplug[16] {},irqRelease[12] {};Display13Power::Result released;Display13Clock::Change clock;
 	IOWorkLoop *acquiredGate=nullptr;bool gateAttempted=false,gateReady=false;uint64_t gateEvidence[8] {};
@@ -10149,7 +11254,7 @@ void XE::wrapAlderLakeNEngineDisable(void *power) {
 			if(ensureGate() && adlnBeginClockGuard(guard)) {
 				Display13FBDBUFIO io {c.map};status=Display13DBUF::stop(io,c.dbuf);
 				if(status==Display13DBUF::Status::Complete) {
-					Display13FBClockIO clockIO {c.map};clock=Display13Clock::stop(clockIO,{true,false,0});
+					Display13FBClockIO clockIO {c.map};clock=Display13Clock::stop(clockIO,{true,false,0},display13ClockVariant());
 					if(clock.status!=Display13Clock::ChangeStatus::Complete) {status=Display13DBUF::Status::Power;adlnFault(c.clockFaulted,__LINE__);}
 					else {
 						if(clock.before.nativeHz())c.resumeClockHz=clock.before.nativeHz();
@@ -10183,7 +11288,7 @@ void XE::wrapAlderLakeNEngineDisable(void *power) {
 					}
 				}
                 if(status==Display13DBUF::Status::Complete)c.engineEnabled=false;
-                if(status==Display13DBUF::Status::Complete && c.bridge.bootAdopted && (c.bridge.state.borrowed&1) &&
+                if(!systemSuspend && status==Display13DBUF::Status::Complete && c.bridge.bootAdopted && (c.bridge.state.borrowed&1) &&
                     (dual || (c.pipe[0].memoryFramebuffer && !Display13FBMemory::field<uint8_t>(c.pipe[0].memoryFramebuffer,0x1E0))))restoreHPD();
 
 				adlnEndClockGuard(guard,status!=Display13DBUF::Status::Complete && !clock.writes && !c.clockStopped);
@@ -10192,11 +11297,11 @@ void XE::wrapAlderLakeNEngineDisable(void *power) {
 	}
     // A repeated native IRQ disable can precede an idempotent engine stop.
     // Revalidate/re-arm HPD even when no shared resource mutation was needed.
-    if(dual && status==Display13DBUF::Status::Complete && !hotplug[0] && !c.bridge.state.suspended &&
+    if(!systemSuspend && dual && status==Display13DBUF::Status::Complete && !hotplug[0] && !c.bridge.state.suspended &&
        c.bridge.bootAdopted && (c.bridge.state.borrowed&1) && c.clockStopped && !c.engine.domains)restoreHPD();
 
 	if(status==Display13DBUF::Status::Complete)c.engineEnabled=false;
-	else adlnFault(c.bridge.state.faulted,__LINE__);
+	else if(c.dbuf.faulted || c.clockFaulted || released.writes || clock.writes)adlnFault(c.bridge.state.faulted,__LINE__);
 	c.writes+=released.writes;
 	record[0]=1;record[1]=static_cast<uint32_t>(status);record[2]=c.engineEnabled;record[3]=c.engine.domains;
 	record[4]=static_cast<uint32_t>(clock.status);record[5]=c.clockStopped;record[6]=c.resumeClockHz;
@@ -10211,43 +11316,264 @@ void XE::wrapAlderLakeNEngineDisable(void *power) {
 
 void XE::wrapAlderLakeNPowerOverride(void *power,bool enable) {
 	auto &c=display13FBPower;if(!c.lock || power!=c.power || !c.controller)return;
+	// The last hwShutdown can suspend the power banks before returning.
+	// Return idle TC PHY ownership while its access lease is still usable.
+	// Ordinary display/system sleep override calls keep their existing policy.
+	if(!enable && callbackXE->display13ShutdownPowerCaller &&
+	   reinterpret_cast<uintptr_t>(__builtin_return_address(0))==callbackXE->display13ShutdownPowerCaller)
+		finishDisplay13TCShutdown(c.controller);
 	// override(true) is only reached by the donor's simulator backend; our
 	// physical object has simulator=0. Do not force unrelated DDI/AUX domains.
-	if(!enable)wrapAlderLakeNEngineDisable(power);
-	uint64_t record[32] {};Display13Power::Result result;IOLockLock(c.lock);
+	if(!enable)stopDisplay13Engine(power,true);
+	uint64_t record[32] {},suspendIRQ[24] {};Display13Power::Result result;
+	IOWorkLoop *acquiredGate=nullptr;IOLockLock(c.lock);
 	if(callbackXE->display13FBLifecycleHooksReady && !enable && c.bridge.begun && !c.bridge.state.faulted &&
 		!c.engineEnabled && c.clockStopped && !c.dbuf.owned && !Display13WM::busyPipes(c.pipe)) {
 		if(c.bridge.state.suspended)result.status=Display13Power::Status::Complete;
 		else {
 			auto &irq=display13FBIRQ;Display13FBIRQIO irqIO {irq.base};
-			const auto saved=IOSimpleLockLockDisableInterrupt(irq.lock);
-			const bool quiet=!irq.quiescing && Display13FBIRQ::quiescent(irqIO,irq.state,c.bridge.state.allowed,irq.handlers);
-			if(quiet) {irq.quiescing=true;irq.blockedPipes=7;}
-			IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
-			if(quiet) {
-				Display13FBPowerIO io {c.map};result=c.bridge.suspend(io);
+			const bool multi=Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring);
+			bool gated=!multi;
+			suspendIRQ[0]=1;suspendIRQ[1]=multi;suspendIRQ[2]=c.bridge.state.allowed;
+			if(multi && c.workLoop && Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)==c.workLoop &&
+			   callbackXE->adlnWorkLoopInGate && callbackXE->adlnWorkLoopTryClose && callbackXE->adlnWorkLoopOpen) {
+				suspendIRQ[3]=reinterpret_cast<bool (*)(const IOWorkLoop *)>(callbackXE->adlnWorkLoopInGate)(c.workLoop);
+				if(suspendIRQ[3])gated=true;
+				else if(reinterpret_cast<bool (*)(IOWorkLoop *)>(callbackXE->adlnWorkLoopTryClose)(c.workLoop)) {
+					acquiredGate=c.workLoop;suspendIRQ[4]=1;gated=true;
+				}
+			}
+			suspendIRQ[5]=gated;
+			Display13FBIRQ::PowerReleaseScope scope;bool quiet=false;
+			if(gated && irq.lock && irq.base && adlnIRQOwner(static_cast<IOService *>(c.controller))) {
+				const auto saved=IOSimpleLockLockDisableInterrupt(irq.lock);
+				suspendIRQ[6]=irq.handlers;suspendIRQ[7]=irq.scopes.display;suspendIRQ[8]=irq.softwareHandlers;
+				suspendIRQ[9]=irq.state.enabled;suspendIRQ[10]=irqIO.read(Display13FBIRQ::Master);
+				suspendIRQ[11]=irq.state.active;suspendIRQ[12]=irq.quiescing;
+				for(unsigned i=0;i<3;++i)suspendIRQ[13+i]=__atomic_load_n(reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(c.controller)+0xE08+4*i),__ATOMIC_ACQUIRE);
+				// Engine idle keeps HPD alive. Full suspend must explicitly park
+				// that IRQ ownership, not reject the master enable we just armed.
+				// Require all consumers and competing work to retire first.
+				if(multi) {
+					const auto status=!irq.quiescing && irq.scopes.total==irq.handlers ?
+						Display13FBIRQ::beginPowerRelease(irqIO,irq.state,scope,c.bridge.state.allowed,7,
+							irq.scopes.display,irq.softwareHandlers,suspendIRQ[13],suspendIRQ[14],suspendIRQ[15]) : Display13FBIRQ::Status::Unavailable;
+					suspendIRQ[16]=static_cast<uint32_t>(status);quiet=status==Display13FBIRQ::Status::Complete;
+				} else quiet=!irq.quiescing && Display13FBIRQ::quiescent(irqIO,irq.state,c.bridge.state.allowed,irq.handlers);
+				if(quiet || scope.held) {irq.quiescing=true;irq.blockedPipes=7;}
+				IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
+			}
+			suspendIRQ[17]=quiet;suspendIRQ[18]=c.bridge.auxBusy();
+			if(quiet) {Display13FBPowerIO io {c.map};result=c.bridge.suspend(io);}
+			if(quiet || scope.held) {
 				const auto done=IOSimpleLockLockDisableInterrupt(irq.lock);
+				suspendIRQ[19]=scope.parked;
+				if(scope.held && result.status!=Display13Power::Status::Complete)
+					suspendIRQ[20]=static_cast<uint32_t>(Display13FBIRQ::endPowerRelease(irqIO,irq.state,scope));
+				// Successful suspend consumes the scope with DE masked. Re-arming
+				// HPD here would undo suspend when firmware still owns PW1.
+				scope.held=false;suspendIRQ[21]=irq.state.enabled;
 				irq.quiescing=false;irq.blockedPipes=0;IOSimpleLockUnlockEnableInterrupt(irq.lock,done);
 			}
+			suspendIRQ[22]=static_cast<uint32_t>(result.status);suspendIRQ[23]=c.bridge.state.suspended;
 		}
 	}
-	if(result.status!=Display13Power::Status::Complete)adlnFault(c.bridge.state.faulted,__LINE__);
+	if(result.status!=Display13Power::Status::Complete && result.writes)adlnFault(c.bridge.state.faulted,__LINE__);
 	display13FBPowerRecord(record,8,enable,result);IOLockUnlock(c.lock);
+	if(acquiredGate)reinterpret_cast<void (*)(IOWorkLoop *)>(callbackXE->adlnWorkLoopOpen)(acquiredGate);
+	if(suspendIRQ[0])IORegistryEntry::getRegistryRoot()->setProperty("N97FBSuspendIRQ",suspendIRQ,sizeof(suspendIRQ));
 	adlnPublishPowerRecord("N97FBPowerOverride",record);
 }
+
+// Check the resources themselves before allowing an already-enabled engine
+// to serve another framebuffer. A partial loss does not invalidate the other
+// pipes, Type-C ownership, GGTT or the system-sleep restoration epoch.
+static bool display13RetainedEngine(bool repair) {
+    auto &c=display13FBPower;
+    if (c.clockFaulted || c.dbuf.faulted || c.bridge.state.faulted) return false;
+    Display13FBPowerIO power{c.map};
+    if (!power.readable(Display13Power::Driver)) return false;
+    const auto well=power.read(Display13Power::Driver);
+    if (well==UINT32_MAX || (well&3)!=3) return false;
+    Display13FBClockIO io{c.map};
+    const auto pll=io.read(Display13Clock::PLL);
+    if (pll==UINT32_MAX) return false;
+    const bool running=(pll&0xc0000000U)==0xc0000000U;
+    Display13FBDBUFIO buffers{c.map};
+    const auto expected=c.dbuf.requested | c.dbuf.consumers | c.dbuf.unretired;
+    if (running && Display13DBUF::retainedSlices(buffers,expected,false)) return true;
+    if (!repair || !c.dbuf.begun || c.dbuf.faulted || c.dbuf.updating ||
+        !Display13Power::held(power,c.bridge.state,Display13Power::bit(Display13Power::Domain::PW1))) return false;
+    if (!running) {
+        // An in-flight PLL or a live timing engine belongs to another
+        // transition. Only re-enable the previously selected frequency.
+        const auto live=Display13Clock::read(io,display13ClockVariant());
+        if ((pll&0xc0000000U) || live.status!=Display13Clock::Status::Disabled ||
+            c.clock.status!=Display13Clock::Status::Complete || live.refKHz!=c.clock.refKHz ||
+            !c.resumeClockHz || c.resumeClockHz!=c.clock.nativeHz() ||
+            Display13WM::busyPipes(c.pipe)) return false;
+        Display13FBClockGuard guard;
+        if (!adlnBeginClockGuard(guard)) return false;
+        const auto changed=Display13Clock::set(io,c.resumeClockHz,{true,true,0},display13ClockVariant());
+        const bool ready=changed.status==Display13Clock::ChangeStatus::Complete;
+        // Firmware may decline preparation before any clock register is changed.
+        // Restore IRQ ownership so a later wake can retry that transaction.
+        if (!ready && changed.clockRegistersWritten) adlnFault(c.clockFaulted,__LINE__);
+        adlnEndClockGuard(guard,ready || !changed.clockRegistersWritten);
+        if (!ready) return false;
+        c.clock=changed.after;
+        adlnInvalidateWM();
+    }
+    return Display13DBUF::retainedSlices(buffers,expected,true);
+}
+
+// Called with the display owner lock. No framebuffer or connector owns this
+// transition. Native global wake and a transport that bypasses native wake
+// both enter here; a second caller must not reset an already running peer.
+bool XE::restoreDisplay13ResourcesLocked(void *power,bool waking) {
+    auto &c=display13FBPower;
+    uint64_t record[32] {},cold[12] {};Display13Power::Result result;
+    if(power!=c.power || !c.controller || !callbackXE->display13FBLifecycleHooksReady ||
+       !c.bridge.begun || c.bridge.state.faulted || c.clockFaulted ||
+       !Display13Power::objectAssociations(power,0x80,c.controller,0x1C20))return false;
+    // Serialize against hotplug/port work. Try-close while holding the owner
+    // lock: another native callback may own the gate and be waiting for us.
+    auto loop=c.workLoop;
+    if(!loop || Display13FBMemory::field<IOWorkLoop *>(c.controller,0xE00)!=loop ||
+       !callbackXE->adlnWorkLoopInGate || !callbackXE->adlnWorkLoopTryClose || !callbackXE->adlnWorkLoopOpen)return false;
+    struct Gate {
+        IOWorkLoop *loop;mach_vm_address_t open;bool acquired;
+        ~Gate(){if(acquired)reinterpret_cast<void (*)(IOWorkLoop *)>(open)(loop);}
+    } gate{loop,callbackXE->adlnWorkLoopOpen,false};
+    if(!reinterpret_cast<bool (*)(const IOWorkLoop *)>(callbackXE->adlnWorkLoopInGate)(loop)) {
+        gate.acquired=reinterpret_cast<bool (*)(IOWorkLoop *)>(callbackXE->adlnWorkLoopTryClose)(loop);
+        if(!gate.acquired)return false;
+    }
+    Display13FBBootIO io{c.map};
+    const auto driver=io.read(Display13Power::Driver);
+    if(driver==UINT32_MAX)return false;
+    // The donor also restores from its low-power exit with waking=false.
+    // Hardware state, not that hint, determines whether shared state was lost.
+    const bool lost=!(driver&3) || c.bridge.state.suspended;
+    if(!lost && !c.restorePending && c.engineEnabled && !c.clockStopped)
+        return display13RetainedEngine(true);
+    if(lost && !c.restorePending) {
+        c.firmwareLink=nullptr;c.firmwarePlane={};
+        ++c.restoreEpoch;c.restorePending=true;
+        c.dbuf.restorePending|=c.dbuf.selected;
+        for(unsigned tc=0;tc<4;++tc) {
+            c.tcMode[tc].notePowerLoss();c.tcSignalReady[tc]=false;c.tcDPLink[tc]={};
+        }
+        c.bridge.state.suspended=true;
+        c.engineEnabled=false;c.clockStopped=true;
+        if(!c.resumeClockHz)c.resumeClockHz=c.clock.nativeHz();
+        auto &irq=display13FBIRQ;
+        const auto saved=IOSimpleLockLockDisableInterrupt(irq.lock);
+        irq.powerLost=true;irq.rearmPending=true;
+        IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
+    }
+    cold[0]=c.restorePending;cold[1]=c.restoreEpoch;
+    // This is a PHY/protocol prerequisite, not a condition for shared wake.
+    // Combo HDMI/DP/eDP and TC legacy/DP-alt outputs use the same shared path.
+    const auto selectDSI=[&](uint32_t ddi) {
+        if(!c.restorePending || c.transcoders.dsi0Pipe>=3)return true;
+        constexpr uint32_t reg=0x6B094;
+        const auto before=io.read(reg);cold[2]=before;
+        if(before==UINT32_MAX)return false;
+        if(!(before&1)) {
+            if(ddi&3)return false;
+            *reinterpret_cast<volatile uint32_t *>(c.map->getVirtualAddress()+reg)=before|1;
+        }
+        cold[3]=io.read(reg);return cold[3]!=UINT32_MAX && (cold[3]&1);
+    };
+    result=Display13Power::restore(io,c.bridge.state,c.restorePending,selectDSI);
+    if(result.status==Display13Power::Status::Complete && c.restorePending) {
+        // No clock/MBUS writes after any output starts scanning out.
+        if(!Display13FBIRQ::consumersStopped(io,7,c.transcoders))result.status=Display13Power::Status::NotReady;
+        else {
+            cold[4]=io.read(0x4438C);
+            if(cold[4]!=c.dbuf.mbus)
+                *reinterpret_cast<volatile uint32_t *>(c.map->getVirtualAddress()+0x4438C)=c.dbuf.mbus;
+            cold[5]=io.read(0x4438C);
+            if(cold[5]!=c.dbuf.mbus || !Display13Power::restoreGGTT(
+                [&](uint32_t r){return io.read(r);},
+                [&](uint32_t r,uint32_t v){*reinterpret_cast<volatile uint32_t *>(c.map->getVirtualAddress()+r)=v;}))
+                result.status=Display13Power::Status::NotReady;
+            else for(unsigned i=0;i<4;++i)
+                if(!(io.read(Display13DBUF::regs[i])&Display13DBUF::Request))c.dbuf.owned&=~(1U<<i);
+        }
+    }
+    if(result.status==Display13Power::Status::Complete &&
+       !Display13Power::publishObject(c.bridge,power,0x80,c.controller,0x1C20))result.status=Display13Power::Status::NotReady;
+    cold[6]=static_cast<uint32_t>(result.status);cold[7]=c.bridge.state.deferredTC;
+    const bool ready=result.status==Display13Power::Status::Complete &&
+        ((c.engineEnabled && !c.restorePending && !c.clockStopped) || enableDisplay13EngineLocked(power));
+    if(ready)c.restorePending=false;
+    else if(result.status==Display13Power::Status::Complete)result.status=Display13Power::Status::NotReady;
+    // A read/preflight rejection retains the pending generation. Partial
+    // hardware failures are already latched by the resource that owns them.
+    cold[8]=c.engineEnabled;cold[9]=c.clockStopped;cold[10]=c.dbuf.restorePending;cold[11]=c.bridge.state.faulted;
+    display13FBPowerRecord(record,9,waking,result);
+    adlnPublishPowerRecord("N97FBPowerRestore",record);
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13SharedResume",cold,sizeof(cold));
+    return ready;
+}
+
+bool XE::restoreDisplay13Ports(IOService *controller,unsigned onlyDDI) {
+    auto &c=display13FBPower;bool ready=true;uint32_t ports[10]={1};
+    for(unsigned tc=0;c.lock && tc<4;++tc) {
+        if(onlyDDI!=UINT32_MAX && tc+3!=onlyDDI)continue;
+        IOLockLock(c.lock);
+        const bool pending=c.controller==controller && c.tcMode[tc].restorePending;
+        auto port=pending ? c.tcObject[tc] : nullptr;
+        const auto mode=c.tcMode[tc].selectedMode;
+        if(port)port->retain();
+        IOLockUnlock(c.lock);
+        if(pending && !port)ready=false;
+        if(port) {
+            ports[1+2*tc]=mode;ports[2+2*tc]=wrapDisplay13TCMode(port,mode);
+            if(ports[2+2*tc]!=kIOReturnSuccess)ready=false;
+            port->release();
+        }
+    }
+    ports[9]=ready;IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13ResumePorts",ports,sizeof(ports));
+    return ready;
+}
+
+// prepareToExitSleep invokes a void restorePowerWellsState and otherwise
+// continues on failure. Intercept at the enclosing status-returning FB entry
+// so a busy/partial shared transition cannot fall through into native writers.
+bool XE::prepareDisplay13Wake(IOService *fb) {
+    auto &c=display13FBPower;
+    if(!c.lock || !fb || fb->getMetaClass()->getClassSize()<0x4B90)return true;
+    auto controller=Display13FBMemory::field<IOService *>(fb,0x1D0);
+    IOLockLock(c.lock);
+    if(controller!=c.controller || !c.bridge.begun){IOLockUnlock(c.lock);return true;}
+    Display13FBBootIO io{c.map};const auto driver=io.read(Display13Power::Driver);
+    const bool needed=c.restorePending || c.bridge.state.suspended || !(driver&3) ||
+        (c.engineEnabled && !c.clockStopped && !display13RetainedEngine(false));
+    const bool ready=driver!=UINT32_MAX && (!needed || restoreDisplay13ResourcesLocked(c.power,true));
+    unsigned ddi=UINT32_MAX;bool connected=false;
+    const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
+    if(ready && pipe<3 && c.pipe[pipe].powerPath.binding.status==TGLFBBinding::Status::Complete) {
+        ddi=c.pipe[pipe].powerPath.binding.ddi;
+        Display13TC::Port port;
+        if(Display13TC::Port::resolve(ddi,port) && c.tcMode[ddi-3].restorePending) {
+            const auto sde=io.read(0xC4000),north=io.read(0x44470);
+            connected=sde==UINT32_MAX || north==UINT32_MAX || port.legacyHPD(sde) || port.altHPD(sde,north);
+        }
+    }
+    IOLockUnlock(c.lock);
+    // A disconnected peer must reach native probing/teardown, not prevent
+    // every other FB from waking. Only this output's live TC link is required.
+    return ready && (!connected || restoreDisplay13Ports(controller,ddi));
+}
+
 void XE::wrapAlderLakeNPowerRestore(void *power,bool waking) {
-	auto &c=display13FBPower;if(!c.lock || power!=c.power || !c.controller)return;
-	uint64_t record[32] {};Display13Power::Result result;IOLockLock(c.lock);
-	if(callbackXE->display13FBLifecycleHooksReady && c.bridge.begun && !c.bridge.state.faulted && !c.clockFaulted &&
-		Display13Power::objectAssociations(power,0x80,c.controller,0x1C20)) {
-		Display13FBPowerIO io {c.map};result=Display13Power::restore(io,c.bridge.state);
-		if(result.status==Display13Power::Status::Complete &&
-			!Display13Power::publishObject(c.bridge,power,0x80,c.controller,0x1C20))result.status=Display13Power::Status::NotReady;
-	}
-	if(result.status!=Display13Power::Status::Complete)adlnFault(c.bridge.state.faulted,__LINE__);
-	display13FBPowerRecord(record,9,waking,result);IOLockUnlock(c.lock);
-	adlnPublishPowerRecord("N97FBPowerRestore",record);
-	if(result.status==Display13Power::Status::Complete)wrapAlderLakeNEngineEnable(power);
+    auto &c=display13FBPower;if(!c.lock || power!=c.power || !c.controller)return;
+    IOLockLock(c.lock);const bool ready=restoreDisplay13ResourcesLocked(power,waking);
+    auto controller=static_cast<IOService *>(c.controller);IOLockUnlock(c.lock);
+    if(ready)restoreDisplay13Ports(controller);
 }
 
 void XE::wrapAlderLakeNPrimaryDBUF(OSObject *plane,uint32_t start,uint32_t end,bool wait) {
@@ -10258,6 +11584,7 @@ void XE::wrapAlderLakeNPrimaryDBUF(OSObject *plane,uint32_t start,uint32_t end,b
 	IORecursiveLockLock(mutex);
 	uint64_t record[20] {};IOLockLock(c.lock);
 	const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
+	if(dsiSharedWriterStopped(fb,pipe)) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);return;}
 	if(pipe>=3 || c.pipe[pipe].destroyingPath) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);return;}
 	Display13DBUF::Status status=Display13DBUF::Status::Unavailable;
 	auto path=fb ? Display13FBMemory::field<OSObject *>(plane,0x70) : nullptr;
@@ -10307,21 +11634,23 @@ void XE::wrapAlderLakeNPlanarDBUFWrite(void *access,uint64_t reg,uint32_t value)
 	if(fb->getMetaClass()->getClassSize()<0x4B90) {fb->release();return;}
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex) {fb->release();return;}
 	IORecursiveLockLock(mutex);IOLockLock(c.lock);
+	if(dsiSharedWriterStopped(fb,pipe)) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);fb->release();return;}
 	if(c.pipe[pipe].destroyingPath) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);fb->release();return;}
 	uint64_t record[14] {2,reg,value};auto status=Display13DBUF::Status::Unavailable;
 	auto path=Display13FBMemory::singlePath<OSObject *>(fb);
 	auto plane=path && path->getMetaClass()->getClassSize()>=0x3730 ? Display13FBMemory::field<OSObject *>(path,0x32C8) : nullptr;
 	// -wex-adlp-edp: this donor helper also writes the initial RGB allocation,
-	// split a third/two thirds as for planar YUV. On the single panel pipe a
-	// pipe-scaled RGB mode (looks-like 1600x1000, a 3200-wide primary) keeps
-	// that third and underruns whenever memory is busy. Give the RGB primary
-	// the single-pipe layout that setupDBUF programs instead.
+	// split a third/two thirds as for planar YUV. On pipe 0 a pipe-scaled RGB
+	// mode (looks-like 1600x1000, a 3200-wide primary) keeps that third and
+	// underruns whenever memory is busy. Give pipe 0's RGB primary its full
+	// S0/S1 allocation ({40,2048}, independent of pipes 1/2 on S2/S3) instead.
 	if(callbackXE->display13PanelDP && pipe==0 && plane && plane->getMetaClass()->getClassSize()>=0x1C8 &&
-	   !Display13FBTopology::multiOutputWiring(callbackXE->adlnOutputWiring) &&
+	   !Display13DBUF::overlapsOther(c.dbuf,pipe,{40,2048}) &&
+	   !(Display13DBUF::slices({40,2048})&~Display13DBUF::allowed(c.dbuf,pipe)) &&
 	   Display13WM::supportedRGBControl(Display13FBMemory::field<uint32_t>(plane,0x100)) &&
 	   Display13FBMemory::field<uint32_t>(plane,0x10C)==value) {
 		const auto wanted=Display13DBUF::hardwareRaw(c.dbuf,pipe,{40,2048});
-		if(wanted && wanted!=value) {
+		if(wanted && wanted!=UINT32_MAX && wanted!=value) {
 			record[2]=value|(uint64_t(wanted)<<32);
 			*reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(plane)+0x10C)=wanted;value=wanted;
 		}
@@ -10360,6 +11689,7 @@ void XE::wrapDisplay13CursorDBUF(OSObject *plane) {
 	IORecursiveLockLock(mutex);IOLockLock(c.lock);
 	Display13DBUF::Status status=Display13DBUF::Status::Unavailable;uint64_t record[16] {};
 	const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
+	if(dsiSharedWriterStopped(fb,pipe)) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);return;}
 	if(pipe>=3 || c.pipe[pipe].destroyingPath) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);return;}
 	auto path=Display13FBMemory::field<OSObject *>(plane,0x70);
 	const auto binding=adlnInspectPathBinding(fb,path,callbackXE->adlnPlatform,callbackXE->adlnOutputWiring);
@@ -10421,7 +11751,8 @@ void XE::adlnSetupDBUFPipe(IOService *controller,IOService *fb,unsigned pipe,boo
 	if(pipe>=3 || !fb || fb->getMetaClass()->getClassSize()<0x4B90)return;
 	auto mutex=Display13FBMemory::field<IORecursiveLock *>(fb,0x4220);if(!mutex)return;
 	IORecursiveLockLock(mutex);IOLockLock(c.lock);
-	Display13DBUF::Layout layout;Display13DBUF::Range relativePrimary;OSObject *plane=nullptr;uint64_t record[18] {},resume[6] {};
+	if(dsiSharedWriterStopped(fb,pipe)) {IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);return;}
+	Display13DBUF::Layout layout;Display13DBUF::Range relativePrimary;OSObject *plane=nullptr;uint64_t record[20] {},resume[6] {};
 	auto path=Display13FBMemory::singlePath<OSObject *>(fb);
 	const auto binding=adlnInspectPathBinding(fb,path,callbackXE->adlnPlatform,callbackXE->adlnOutputWiring);
 	const bool associated=Display13FBMemory::boundPipe(c.pipe,fb)==pipe &&
@@ -10476,7 +11807,18 @@ void XE::adlnSetupDBUFPipe(IOService *controller,IOService *fb,unsigned pipe,boo
 		// arm it after this allocation; keep its old slices pending until then.
 		IOLockLock(c.lock);
 		if(!allocated || c.watermarkFaulted)layout.status=Display13DBUF::Status::Faulted;
-		else if(layout.active && (c.pipe[pipe].wmPending || c.pipe[pipe].wmLatch.status!=Display13WM::Status::Complete))layout.status=Display13DBUF::Status::Conflict;
+		else if(layout.active && (c.pipe[pipe].wmPending || c.pipe[pipe].wmLatch.status!=Display13WM::Status::Complete)) {
+			// An enabled timing pipe can still be preparing its primary, or
+			// waiting for the live surface to catch up. The WM proof explicitly
+			// leaves those cases pending. Allocation success is not retirement:
+			// retain the old slices and clock guard until a later native arm
+			// proves the actual scanout. Other unavailable/failed proofs are not
+			// permission to continue an active allocation.
+			const auto &latch=c.pipe[pipe].wmLatch;
+			const bool awaiting=latch.status==Display13WM::Status::Unavailable &&
+				(latch.check==Display13WM::LatchCheck::AwaitingScanout || latch.check==Display13WM::LatchCheck::AwaitingFlip);
+			if(!awaiting)layout.status=Display13DBUF::Status::Conflict;
+		}
 		if(layout.status==Display13DBUF::Status::Complete && !optimized)
 			reinterpret_cast<uint8_t *>(controller)[0x1AFA]=0;
 	}
@@ -10485,12 +11827,17 @@ void XE::adlnSetupDBUFPipe(IOService *controller,IOService *fb,unsigned pipe,boo
 	record[5]=c.dbuf.pipe[pipe].primary.start;record[6]=c.dbuf.pipe[pipe].primary.end;record[7]=c.dbuf.pipe[pipe].cursor.start;record[8]=c.dbuf.pipe[pipe].cursor.end;
 	record[9]=c.dbuf.consumers;record[10]=c.dbuf.unretired;record[11]=c.dbuf.requested;record[12]=c.dbuf.powered;
 	record[13]=c.pipe[pipe].wmPending;record[14]=c.pipe[pipe].watermarkClockHz;record[15]=static_cast<uint32_t>(c.pipe[pipe].wmLatch.status);record[16]=pipe;record[17]=binding.ddi;
+	record[18]=static_cast<uint32_t>(c.pipe[pipe].wmLatch.check);record[19]=c.dbuf.faulted;
 	IOLockUnlock(c.lock);IORecursiveLockUnlock(mutex);
 	adlnPublishMemory("N97FBDBUFLayout",pipe,record,sizeof(record));
+	if(layout.status!=Display13DBUF::Status::Complete)adlnPublishMemory("N97FBDBUFLayoutFailure",pipe,record,sizeof(record),true);
 	if(resume[0])adlnPublishMemory("N97FBDBUFColdResume",pipe,resume,sizeof(resume));
 }
 void XE::wrapAlderLakeNDefaultDBUF(IOService *controller) {adlnSetupDBUF(controller,false);}
 void XE::wrapAlderLakeNOptimizedDBUF(IOService *controller) {adlnSetupDBUF(controller,true);}
+
+
+
 
 void XE::wrapAlderLakeNPowerInit(void *power,void *controller) {
 	auto &c=display13FBPower; if(!c.lock)return;
@@ -10514,16 +11861,24 @@ void XE::wrapAlderLakeNPowerInit(void *power,void *controller) {
 			// Reference failures retain mappings/objects for diagnosis until reboot.
 			service->retain();static_cast<OSObject *>(power)->retain();static_cast<OSObject *>(c.access)->retain();
 			Display13FBPowerIO io {map};
-			const auto wells=io.read(Display13Power::Driver),a=io.read(0x60400),pipeA=io.read(0x70008);
-			const auto bootPort=Display13FBTopology::bootDDI(callbackXE->adlnOutputWiring,a,true);
-			const bool dpBoot=bootPort<7 && (callbackXE->adlnOutputWiring.dp&(1U<<bootPort));
-			const auto ddi=bootPort<7 ? io.read(0x64000+0x100*bootPort) : UINT32_MAX;
+            const auto wells=io.read(Display13Power::Driver);
+            const bool pipePowered=Display13FBIRQ::powered(wells,0);
+            const auto a=pipePowered ? io.read(0x60400) : UINT32_MAX;
+            const auto pipeA=pipePowered ? io.read(0x70008) : UINT32_MAX;
+            const bool dsi=callbackXE->adlnOutputWiring.dsi==1;
+			const auto bootPort=dsi ? 0U : Display13FBTopology::bootDDI(callbackXE->adlnOutputWiring,a,true);
+			const bool dpBoot=bootPort<7 && (callbackXE->adlnOutputWiring.links()&(1U<<bootPort));
+			const bool prepared=bootPort<7 && (dsi || bootPort==callbackXE->display13PreparedDDI);
+			const auto ddi=pipePowered && prepared ? io.read(0x64000+0x100*bootPort) : UINT32_MAX;
 			// The initial protected references belong to the measured pipe A /
 			// selected boot display. Validate that live topology before acquiring
 			// them. Resource/surface/IRQ adoption remains a separate operation.
-			bool boot=bootPort<7 && wells!=UINT32_MAX && (wells&(1U<<10)) &&
+            Display13FBBootIO sourceIO{map};
+			bool boot=dsi ? callbackXE->dsiBoot.complete() &&
+                XELP::DSI::bootUnchanged(sourceIO,callbackXE->dsiBoot,xelpMemory) :
+                prepared && wells!=UINT32_MAX && (wells&(1U<<10)) &&
 				pipeA!=UINT32_MAX && ddi!=UINT32_MAX && (pipeA&(1U<<31)) && (ddi&(1U<<31));
-			for(unsigned pipe=1;pipe<3;++pipe) if(wells&(1U<<(2*(5+pipe)))) {
+			for(unsigned pipe=1;boot && pipe<3;++pipe) if(Display13FBIRQ::powered(wells,pipe)) {
 				const auto trans=io.read(0x60400+pipe*0x1000);
 				boot=boot && trans!=UINT32_MAX && !(trans&(1U<<31));
 			}
@@ -10531,24 +11886,30 @@ void XE::wrapAlderLakeNPowerInit(void *power,void *controller) {
                 Display13FBBootIO bootIO{map};boot=Display13TC::Boot::capture(bootIO,true,bootPort,0,dpBoot).valid();
             }
             if(boot && dpBoot) {
-                Display13FBBootIO bootIO{map};const auto source=AlderLakeN::readDisplay(bootIO,true);uint32_t aux=0;
+                Display13FBBootIO bootIO{map};auto &source=c.displayScratch;AlderLakeN::readDisplay(bootIO,true,source);uint32_t aux=0;
                 const auto tc=Display13TC::Boot::capture(bootIO,bootPort>=3,bootPort,0,true);
-                boot=AlderLakeN::dpSourceUnchanged(bootIO,source,0,bootPort,0,bootPort>=3?&tc:nullptr);
+                boot=AlderLakeN::dpSourceUnchanged(bootIO,source,0,bootPort,0,bootPort>=3?&tc:nullptr,(callbackXE->adlnOutputWiring.panel&(1U<<bootPort))!=0);
                 if(bootPort<2)boot=boot && AlderLakeN::value(source,Display13Power::AUX,aux) && (aux&(1U<<(2*bootPort)));
             }
 			if(boot) {
                 result=c.bridge.begin(io,bootPort,callbackXE->adlnOutputWiring.selected());
-                if(result.status==Display13Power::Status::Complete)c.bootDP=dpBoot;
+                if(result.status==Display13Power::Status::Complete){c.bootDP=dpBoot;c.bootPanel=(callbackXE->adlnOutputWiring.panel&(1U<<bootPort))!=0;}
             }
 			else {result.status=Display13Power::Status::InvalidDomains;adlnFault(c.bridge.state.faulted,__LINE__);}
             if(result.status==Display13Power::Status::Complete && dpBoot && bootPort<2) {
-                Display13FBBootIO bootIO{map};const auto source=AlderLakeN::readDisplay(bootIO,true);
-                result=AlderLakeN::holdDPBootAUX(bootIO,source,c.bridge,c.mainLink[bootPort],bootPort);
+                Display13FBBootIO bootIO{map};auto &source=c.displayScratch;AlderLakeN::readDisplay(bootIO,true,source);
+                result=AlderLakeN::holdDPBootAUX(bootIO,source,c.bridge,c.mainLink[bootPort],bootPort,(callbackXE->adlnOutputWiring.panel&(1U<<bootPort))!=0);
                 if(result.status!=Display13Power::Status::Complete)adlnFault(c.bridge.state.faulted,__LINE__);
             }
 			if(result.status==Display13Power::Status::Complete && !Display13Power::publishObject(c.bridge,power,0x80,controller,0xC60)) {
 				result.status=Display13Power::Status::NotReady;adlnFault(c.bridge.state.faulted,__LINE__);
 			}
+            if(result.status==Display13Power::Status::Complete && dsi) {
+                IOLockUnlock(c.lock);
+                const bool bound=callbackXE->bindDSIResources(service);
+                IOLockLock(c.lock);
+                if(!bound){result.status=Display13Power::Status::NotReady;adlnFault(c.bridge.state.faulted,__LINE__);}
+            }
             if(result.status==Display13Power::Status::Complete) {
                 // Initial discovery can call the virtual probe directly without
                 // probePortState. Bind at the proven manager/power-owner boundary
@@ -10557,7 +11918,7 @@ void XE::wrapAlderLakeNPowerInit(void *power,void *controller) {
                 IORegistryEntry::getRegistryRoot()->setProperty("N97FBSharedProbeBound",bound);
                 if(!bound){result.status=Display13Power::Status::NotReady;adlnFault(c.bridge.state.faulted,__LINE__);}
             }
-			if(result.status==Display13Power::Status::Complete && callbackXE->display13FBIRQReady) {
+			if(result.status==Display13Power::Status::Complete && !dsi && callbackXE->display13FBIRQReady) {
 				auto irqLock=*reinterpret_cast<IOSimpleLock **>(static_cast<uint8_t *>(controller)+0x90);
 				if(irqLock) {
 					display13FBIRQ.base=map->getVirtualAddress();display13FBIRQ.lock=irqLock;
@@ -10570,6 +11931,16 @@ void XE::wrapAlderLakeNPowerInit(void *power,void *controller) {
             if(result.status==Display13Power::Status::Complete && dpBoot && bootPort>=3)tcBootDDI=bootPort;
 		} else OSSafeReleaseNULL(map);
 	}
+    if(result.status==Display13Power::Status::Complete && callbackXE->adlnOutputWiring.dsi) {
+        auto getPort=reinterpret_cast<OSObject *(*)(uint32_t)>(callbackXE->tglPortByDDI);
+        auto port=getPort?getPort(0):nullptr;
+        bool adopted=false;
+        if(port) {
+            port->retain();IOLockUnlock(c.lock);adopted=setDSIPortMode(port,1)==kIOReturnSuccess;
+            IOLockLock(c.lock);port->release();
+        }
+        if(!adopted){result.status=Display13Power::Status::NotReady;adlnFault(c.bridge.state.faulted,__LINE__);}
+    }
     if(tcBootDDI<7) {
         // Exact donor start initializes every port before PowerWell::init.
         // Establish the same durable Mode used by probing/hotplug before any
@@ -10582,7 +11953,7 @@ void XE::wrapAlderLakeNPowerInit(void *power,void *controller) {
             adopted=wrapDisplay13TCMode(port,4)==kIOReturnSuccess;
             IOLockLock(c.lock);
             if(adopted) {
-                Display13FBBootIO io{c.map};const auto view=AlderLakeN::readDisplay(io,true);
+                Display13FBBootIO io{c.map};auto &view=c.displayScratch;AlderLakeN::readDisplay(io,true,view);
                 const auto tc=Display13TC::Boot::capture(io,true,tcBootDDI,0);
                 Display13FBTCIO access{port,tcBootDDI-3};
                 adopted=access.owned(tcBootDDI) && access.linkHeld() && view.activePipes==1 &&
@@ -10611,7 +11982,7 @@ bool XE::adlnPowerReference(void *power,uint32_t operation,uint32_t domain) {
 	}
 	uint64_t record[32] {},check[21] {2,operation,domain},auxRecord[10] {},context[24] {},gateEvidence[8] {}; Display13Power::Result result;
 	IOWorkLoop *acquiredGate=nullptr;
-	Display13FBIRQ::PowerReleaseScope releaseScope;uint64_t irqRelease[12] {};
+	Display13FBIRQ::PowerReleaseScope releaseScope;uint64_t irqRelease[16] {};
 	bool previousQuiescing=false;uint32_t previousBlocked=0;
 	bool disableEngine=false;
 	IOLockLock(c.lock);
@@ -10639,6 +12010,14 @@ bool XE::adlnPowerReference(void *power,uint32_t operation,uint32_t domain) {
 				++h[13+(h[7]&3)+((h[7]&8)?4:0)];
 			} else {++h[21];h[8]=h[9]=h[10]=h[11]=h[12]=0;}
 		}
+        // A bank may be off by the time global STOP runs. Capture it before
+        // its last native PG put; retain snapshots of already parked peers.
+        if(operation==2 && c.dbuf.begun) {
+            Display13FBDBUFIO snapshot{c.map};
+            if(Display13DBUF::captureCredits(snapshot,c.dbuf)!=Display13DBUF::Status::Complete) {
+                IOLockUnlock(c.lock);return false;
+            }
+        }
 		Display13FBPowerIO io {c.map};
 		uint32_t released=0;
 		if(operation==2 && domain>=1 && domain<=4 && c.bridge.pgRefs[domain-1]==1)
@@ -10692,9 +12071,21 @@ bool XE::adlnPowerReference(void *power,uint32_t operation,uint32_t domain) {
 				irqRelease[0]=1;irqRelease[1]=released;irqRelease[2]=affected;irqRelease[3]=irq.handlers;
 				irqRelease[4]=irq.scopes.display;irqRelease[5]=irq.softwareHandlers;
 				irqRelease[6]=queued;irqRelease[7]=aux;irqRelease[8]=hpd;
+				// Native short-pulse/hotplug handlers get PG before AUX work
+				// and put it before returning to SWInterruptHandler. That same
+				// gated stack is the releaser, not a competing SW consumer.
+				// Permit only stopped leaf pipe wells: shared PW1/PW2 teardown
+				// still requires the entire software handler to have returned.
+				constexpr uint32_t pipeWells=Display13Power::bit(Display13Power::Domain::PipeA)|
+					Display13Power::bit(Display13Power::Domain::PipeB)|Display13Power::bit(Display13Power::Domain::PipeC);
+				const bool ownSoftware=operation==2 && !(released&~pipeWells) && gateEvidence[4] &&
+					irq.softwareHandlers==1 && irq.softwareThread==reinterpret_cast<uintptr_t>(current_thread());
+				const unsigned competingSoftware=ownSoftware ? 0 : irq.softwareHandlers;
+				irqRelease[12]=ownSoftware;irqRelease[13]=competingSoftware;
+				irqRelease[14]=irq.softwareThread==reinterpret_cast<uintptr_t>(current_thread());irqRelease[15]=gateEvidence[4];
 				const auto status=!irq.quiescing && irq.scopes.total==irq.handlers ?
 					Display13FBIRQ::beginPowerRelease(irqIO,irq.state,releaseScope,released,affected,
-						irq.scopes.display,irq.softwareHandlers,queued,aux,hpd) : Display13FBIRQ::Status::Unavailable;
+						irq.scopes.display,competingSoftware,queued,aux,hpd) : Display13FBIRQ::Status::Unavailable;
 				irqRelease[9]=static_cast<uint32_t>(status);releaseAllowed=status==Display13FBIRQ::Status::Complete;
 				if(releaseScope.held) {irq.quiescing=true;irq.blockedPipes=affected;}
 			} else {
@@ -10728,7 +12119,7 @@ bool XE::adlnPowerReference(void *power,uint32_t operation,uint32_t domain) {
 		}
 		if(result.status==Display13Power::Status::Complete && !Display13Power::publishObject(c.bridge,power,0x80,c.controller,0xC60))
 			result.status=Display13Power::Status::NotReady;
-		if(result.status!=Display13Power::Status::Complete)adlnFault(c.bridge.state.faulted,__LINE__);
+		if(result.status!=Display13Power::Status::Complete && (releaseAllowed || display13FBIRQ.state.faulted))adlnFault(c.bridge.state.faulted,__LINE__);
 		disableEngine=operation==2 && result.status==Display13Power::Status::Complete &&
 			!c.bridge.nativeRefs(1) && c.engineEnabled;
 	} else if(power==c.power && c.controller)adlnFault(c.bridge.state.faulted,__LINE__);
@@ -10745,6 +12136,7 @@ bool XE::adlnPowerReference(void *power,uint32_t operation,uint32_t domain) {
 	if(display13TraceEnabled)IORegistryEntry::getRegistryRoot()->setProperty("N97FBPowerContext",context,sizeof(context));
 	if(gateEvidence[0])IORegistryEntry::getRegistryRoot()->setProperty("N97FBPowerReleaseGate",gateEvidence,sizeof(gateEvidence));
 	if(irqRelease[0])IORegistryEntry::getRegistryRoot()->setProperty("N97FBPowerReleaseIRQ",irqRelease,sizeof(irqRelease));
+    if(irqRelease[12])IORegistryEntry::getRegistryRoot()->setProperty("N97FBOwnSoftwarePGRelease",irqRelease,sizeof(irqRelease));
     IORegistryEntry::getRegistryRoot()->setProperty("N97FBAUXPower",auxRecord,sizeof(auxRecord));
 	if(check[14])IORegistryEntry::getRegistryRoot()->setProperty("N97FBPowerReleaseMap",check,sizeof(check));
 	if(record[4]!=static_cast<uint32_t>(Display13Power::Status::Complete) && record[7]==1)
@@ -10761,7 +12153,27 @@ void XE::wrapAlderLakeNPowerGetPG(void *p,uint32_t d) { adlnPowerReference(p,1,d
 void XE::wrapAlderLakeNPowerPutPG(void *p,uint32_t d) { adlnPowerReference(p,2,d); }
 void XE::wrapAlderLakeNPowerGetDDI(void *p,uint32_t d) { adlnPowerReference(p,3,d); }
 void XE::wrapAlderLakeNPowerPutDDI(void *p,uint32_t d) { adlnPowerReference(p,4,d); }
-void XE::wrapAlderLakeNPowerGetAUX(void *p,uint32_t d) { adlnPowerReference(p,5,d); }
+void XE::wrapAlderLakeNPowerGetAUX(void *p,uint32_t d) {
+    // Capture only the first DSI AUX-A caller. Port's forwarding entry tail
+    // calls this method, so frame zero also identifies its native caller.
+    static bool captured=false;
+    const bool capture=callbackXE && callbackXE->adlnOutputWiring.dsi==1 && d==0 &&
+        __sync_bool_compare_and_swap(&captured,false,true);
+    uint64_t record[6] {1,d,0,UINT64_MAX,0,0};
+    if(capture) {
+        const auto caller=reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+        const auto base=callbackXE->display13DPImage;
+        record[2]=base && caller>=base && caller-base<0xC8000;
+        if(record[2])record[3]=caller-base;
+        record[4]=p==display13FBPower.power;
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIFirstAUXCaller",record,sizeof(record));
+    }
+    const bool complete=adlnPowerReference(p,5,d);
+    if(capture) {
+        record[5]=complete ? 1 : 2;
+        IORegistryEntry::getRegistryRoot()->setProperty("WEXDSIFirstAUXCaller",record,sizeof(record));
+    }
+}
 void XE::wrapAlderLakeNPowerPutAUX(void *p,uint32_t d) { adlnPowerReference(p,6,d); }
 
 IOService *XE::wrapAlderLakeNRejectedAcceleratorProbe(IOService *,IOService *,SInt32 *) {
@@ -10975,6 +12387,7 @@ bool XE::processXELPMemoryStage(KernelPatcher &patcher, size_t index, mach_vm_ad
 	root->setProperty("N97NativeGOPPTEPreservation",ready);
 	root->setProperty("TGLGGTT64Writes",ready);
 	root->setProperty("TGLURBBankTopologyReady",ready);
+
 	patcher.clearError();
 	return ready;
 }
@@ -11048,6 +12461,261 @@ bool XE::processAlderLakeNTaskBoundary(KernelPatcher &patcher, size_t index, mac
 	IORegistryEntry::getRegistryRoot()->setProperty("N97TaskBoundaryPatchReady",ready);
 	return ready;
 }
+
+// initFramebufferResource has acquired the backing but its caller has not
+// published the resource yet. Serialize with slot return under the owner lock.
+void *XE::wrapBootResourceInit(void *pipe,uint32_t index,void *resource) {
+    using Display13FBMemory::field;
+    const auto result=FunctionCast(wrapBootResourceInit,callbackXE->orgBootResourceInit)(pipe,index,resource);
+    auto &c=display13FBPower;
+    if(!result || index || !c.lock || !pipe || !resource)return result;
+    IOLockLock(c.lock);
+    auto fb=c.pipe[0].memoryFramebuffer;
+    auto &boot=c.firmwarePlane;
+    uint32_t record[5] {};
+    const auto accel=field<void *>(pipe,0x88);
+    if(boot.status==Display13FBMemory::Status::Complete && fb && accel && adlnSharedBinding(c.controller,accel) &&
+       field<void *>(pipe,0x98)==fb && field<uint32_t>(pipe,0x284)==field<uint32_t>(fb,0x1dc)) {
+        record[0]=1;record[1]=boot.surface;record[2]=field<uint32_t>(resource,0x194);
+        // A successful resource creation for this FB transfers ownership even
+        // when its layout has already changed. Never retry by GPU address.
+        Display13FBBootIO io{c.map};
+        auto path=Display13FBMemory::singlePath<void *>(fb);
+        auto plane=path && uintptr_t(path)==c.bridge.bootPath ? field<OSObject *>(path,0x32c8) : nullptr;
+        if(!c.memoryFaulted && !c.clockStopped && !c.bridge.state.suspended && !c.bridge.state.faulted &&
+           c.bridge.pipeHeld(io,0) && c.bridge.bootPath && !c.pipe[0].destroyingPath &&
+           plane && plane->getMetaClass()->getClassSize()>=0x1c8 && Display13Handoff::samePlane(boot,plane) &&
+           Display13FBMemory::allocatedSlot(c.controller,fb)==0 &&
+           Display13FBMemory::same(boot.pool,Display13FBMemory::pool(c.controller)) &&
+           !field<void *>(fb,0x4348) && field<uint32_t>(fb,0x4330)==boot.surface &&
+           field<void *>(pipe,0x388)==result && field<uint64_t>(pipe,0x12d0)==boot.surface &&
+           (field<uint32_t>(accel,0xf28)==2 || (!field<void *>(pipe,0x12a0) && !field<void *>(pipe,0x12b8))) &&
+           io.read(0x7019c)==boot.surface && io.read(0x701ac)==boot.surface &&
+           io.read(0x70180)==boot.control && io.read(0x70188)==boot.stride && io.read(0x70190)==boot.size) {
+            record[3]=1;
+            const auto geometry=XELPGeometry::linear(boot.control,boot.stride,boot.size,io.read(0x7018c),io.read(0x701a4));
+            const auto bytes=field<uint32_t>(fb,0x4314);
+            const auto format=(boot.control>>23)&31;
+            const auto tile=field<uint32_t>(resource,0x194);
+            if(geometry.valid && !(boot.control&(1U<<20)) && field<uint8_t>(resource,0xd8)==4 &&
+               field<uint32_t>(resource,0x190)==(format==8?0xc0U:0xd1U) &&
+               (tile==2 || tile==3) && field<uint16_t>(resource,0xb0)==geometry.width &&
+               field<uint16_t>(resource,0xb2)==geometry.height && field<uint64_t>(resource,0xb8)==geometry.pitch &&
+               field<uint32_t>(pipe,0x128c)==geometry.pitch &&
+               bytes>=geometry.pitch*geometry.height && Display13FBMemory::apertureRange(boot.pool,boot.surface,bytes,0x10000000)) {
+                // Reproduce initResourceInfo's LINEAR arm: no Y flag or
+                // auxiliary layout, pitch in 512-byte units. X shares that pitch.
+                auto r=static_cast<uint8_t *>(resource);
+                const uint32_t zero=0,pitch=(geometry.pitch+511)/512,flags=field<uint32_t>(r,0x108)&~(1U<<27);
+                memcpy(r+0x108,&flags,4);memcpy(r+0x188,&pitch,4);memcpy(r+0x194,&zero,4);
+                memcpy(r+0x1bc,&zero,4);memcpy(r+0x1c0,&zero,4);r[0x1ca]|=8;record[4]=1;
+            }
+        }
+        boot={};
+    }
+    IOLockUnlock(c.lock);
+    if(record[0])IORegistryEntry::getRegistryRoot()->setProperty("WEXBootResourceDecision",record,sizeof(record));
+    return result;
+}
+
+static bool installTGLHeapDepthResolve(KernelPatcher &patcher, KernelPatcher::KextInfo *graphics, size_t index, mach_vm_address_t address, size_t size) {
+    // ResourceInfoEntry owns the selected texture's Hi-Z offset, including
+    // heap suballocations. Keep the native dirty tests, replay and resolver.
+    const uint8_t renderFind[] {0x41,0x83,0xBF,0x9C,0x01,0,0,0,0x74,0x4A};
+    const uint8_t renderReplace[] {0x83,0x7B,0x1C,0,0x90,0x90,0x90,0x90,0x74,0x4A};
+    const uint8_t computeFind[] {0x83,0xBF,0x9C,0x01,0,0,0,0x74,0x3A};
+    const uint8_t computeReplace[] {0x41,0x83,0x7E,0x1C,0,0x90,0x90,0x74,0x3A};
+    const char *renderSymbol="__ZN23IntelMTLRenderFunctions7executeEN14IntelMTLRender7eTokensER19IGAccelCommandQueueR26IGAccelSegmentResourceListRK20IOAccelKernelCommandR24IGAccelCommandDescriptorR13IGHeapsAccessR22IOGraphicsAccelerator2R17IGHardwareContextR12IOAccelEvent";
+    const char *computeSymbol="__ZN24IntelMTLComputeFunctions7executeEN15IntelMTLCompute7eTokensER19IGAccelCommandQueueR26IGAccelSegmentResourceListRK20IOAccelKernelCommandR24IGAccelCommandDescriptorR22IOGraphicsAccelerator2R17IGHardwareContextR12IOAccelEvent";
+    if (size <= 0x6C44A ||
+        patcher.solveSymbol<mach_vm_address_t>(index,renderSymbol,address,size) != address+0x4F1F0 ||
+        patcher.solveSymbol<mach_vm_address_t>(index,computeSymbol,address,size) != address+0x6BF20) {
+        patcher.clearError();
+        return false;
+    }
+    auto renderSite=reinterpret_cast<uint8_t *>(address+0x500C1);
+    auto computeSite=reinterpret_cast<uint8_t *>(address+0x6C407);
+    if (memcmp(renderSite,renderFind,sizeof(renderFind)) ||
+        memcmp(computeSite,computeFind,sizeof(computeFind))) {
+        patcher.clearError();
+        return false;
+    }
+    auto apply = [&](uint8_t *site,const uint8_t *from,const uint8_t *to,size_t length) {
+        KernelPatcher::LookupPatch patch {graphics,from,to,length,1};
+        patcher.clearError();
+        patcher.applyLookupPatch(&patch,site,length+1);
+        return patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,to,length);
+    };
+    const bool ready=apply(renderSite,renderFind,renderReplace,sizeof(renderFind)) &&
+        apply(computeSite,computeFind,computeReplace,sizeof(computeFind));
+    if (!ready) {
+        // A failure after the first write must not leave only one path fixed.
+        if (!memcmp(renderSite,renderReplace,sizeof(renderReplace)))
+            apply(renderSite,renderReplace,renderFind,sizeof(renderFind));
+        if (!memcmp(computeSite,computeReplace,sizeof(computeReplace)))
+            apply(computeSite,computeReplace,computeFind,sizeof(computeFind));
+    }
+    patcher.clearError();
+    return ready;
+}
+
+// XELP video IRQ ownership: shared bank1 latch, retry and lifecycle.
+namespace {
+struct XELPVideoIRQIO {
+ volatile uint8_t *bar;
+ uint32_t read(uint32_t reg) {return *reinterpret_cast<volatile uint32_t *>(bar+reg);}
+ void write(uint32_t reg,uint32_t value) {*reinterpret_cast<volatile uint32_t *>(bar+reg)=value;}
+ uint64_t now() {uint64_t tick,ns;clock_get_uptime(&tick);absolutetime_to_nanoseconds(tick,&ns);return ns;}
+};
+using XELPIRQRead=void (*)(void *,uint64_t *,uint32_t);
+static XELPIRQRead xelpIRQBank0[4] {};
+static void (*xelpIRQDispatch)(void *,const uint64_t *);
+static void (*xelpIRQWake)(void *,bool,unsigned);
+static IOSimpleLock *xelpIRQLock;
+static IOTimerEventSource *xelpIRQTimer;
+static IOWorkLoop *xelpIRQLoop;
+static thread_call_t xelpIRQCall;
+static bool xelpIRQInstalled;
+static OSObject *xelpIRQBridge;
+static XELPVideoIRQ::State xelpIRQState;
+static bool xelpIRQEnabled,xelpIRQArmed;
+static XELPVideoIRQIO xelpIRQIO(void *bridge) {
+ auto owner=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(bridge)+0x10);
+ return {*reinterpret_cast<volatile uint8_t **>(owner+0x1240)};
+}
+static void xelpIRQArm() {
+ if(xelpIRQState.pending && !xelpIRQArmed) {
+  xelpIRQArmed=true;
+  if(xelpIRQCall) {
+   uint64_t deadline;
+   clock_interval_to_deadline(xelpIRQState.delayMS,kMillisecondScale,&deadline);
+   thread_call_enter_delayed(xelpIRQCall,deadline);
+  } else {
+   xelpIRQTimer->setTimeoutMS(xelpIRQState.delayMS);
+  }
+ }
+}
+static void xelpIRQRetry(OSObject *,IOTimerEventSource *) {
+ // Dedicated WEX loop: native stop holds IOAccel locks that the accelerator
+ // workloop GART collector also needs. Never join that native gate here.
+ // All native leaves below already run on the hardware IRQ path; no sleeping
+ // IOAccel calls are made. Stop joins this source before releasing the bridge.
+ const auto entryPrior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
+ auto bridge=xelpIRQEnabled ? xelpIRQBridge : nullptr;
+ IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,entryPrior);
+ if(!bridge)return;
+ auto owner=*reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(bridge)+0x10);
+ xelpIRQWake(owner,true,4);
+ const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
+ xelpIRQArmed=false;
+ uint64_t events=0;
+ // Stop can close admission while this callout is acquiring forcewake.
+ if(xelpIRQEnabled) {
+  auto io=xelpIRQIO(bridge);
+  XELPVideoIRQ::service(io,xelpIRQState,io.read(XELPVideoIRQ::Bank),events,true);
+  xelpIRQArm();
+ }
+ IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
+ // Only identities actually acquired above reach native callbacks. In
+ // particular, a retry/timeout never manufactures a stamp or a CSB event.
+ if(events)xelpIRQDispatch(bridge,&events);
+ xelpIRQWake(owner,false,4);
+}
+static void xelpIRQThreadRetry(thread_call_param_t,thread_call_param_t) {
+ xelpIRQRetry(nullptr,nullptr);
+}
+static bool xelpIRQPrepare() {
+ xelpIRQLock=IOSimpleLockAlloc();
+ if(!xelpIRQLock)return false;
+
+ // Acquire a working retry source before replacing the donor bank reader.
+ // It belongs to the plugin: restarting a bridge does not reattach the timer.
+ xelpIRQTimer=IOTimerEventSource::timerEventSource(
+  kIOTimerEventSourceOptionsPriorityWorkLoop,IORegistryEntry::getRegistryRoot(),xelpIRQRetry);
+ if(xelpIRQTimer) {
+  xelpIRQLoop=IOWorkLoop::workLoop();
+  if(xelpIRQLoop && xelpIRQLoop->addEventSource(xelpIRQTimer)==kIOReturnSuccess) {
+   xelpIRQTimer->enable();
+   return true;
+  }
+  OSSafeReleaseNULL(xelpIRQLoop);
+  OSSafeReleaseNULL(xelpIRQTimer);
+ }
+ xelpIRQCall=thread_call_allocate_with_options(xelpIRQThreadRetry,nullptr,
+  THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
+ if(xelpIRQCall)return true;
+ IOSimpleLockFree(xelpIRQLock);xelpIRQLock=nullptr;
+ return false;
+}
+static bool xelpIRQBind(void *bridge) {
+ if(!xelpIRQInstalled)return true; // The donor still owns both banks.
+ if(xelpIRQBridge)return xelpIRQBridge==bridge;
+ xelpIRQBridge=static_cast<OSObject *>(bridge);xelpIRQBridge->retain();
+ return true;
+}
+static void xelpIRQStart(void *bridge) {
+ if(xelpIRQBridge!=bridge)return;
+ const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
+ // Native class-enable clears old IIRs and initializes masks. This is an
+ // explicit epoch invalidation, not a successful delivery of pending work.
+ XELPVideoIRQ::retire(xelpIRQState);
+ // getGPUInfo publishes native engine types3/4/5 at +0x1300. The same
+ // fuse-driven enumeration selects native contexts/rings. A foreign identity
+ // cannot confer ownership on an engine absent from that enumeration.
+ auto owner=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(bridge)+0x10);
+ const auto native=*reinterpret_cast<uint64_t *>(owner+0x1300);
+ xelpIRQState.present=((native&8)?1U:0)|((native&16)?4U:0)|((native&32)?(1U<<31):0);
+ xelpIRQEnabled=true;
+ IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
+}
+static IOReturn xelpIRQCancelTimer(OSObject *,void *,void *,void *,void *) {
+ xelpIRQTimer->cancelTimeout();
+ return kIOReturnSuccess;
+}
+static void xelpIRQStop(void *bridge) {
+ if(xelpIRQBridge!=bridge)return;
+ const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
+ xelpIRQEnabled=false;xelpIRQArmed=false;
+ IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
+ // Admission and rearming are closed. Join the last callback on its own
+ // execution context before dropping the bridge or allowing another epoch.
+ if(xelpIRQCall)thread_call_cancel_wait(xelpIRQCall);
+ else xelpIRQLoop->runAction(xelpIRQCancelTimer,nullptr);
+ // Retire
+ // after it finishes, so it cannot recreate an obligation in a dead epoch.
+ const auto finalPrior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
+ XELPVideoIRQ::retire(xelpIRQState);
+ IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,finalPrior);
+ xelpIRQBridge->release();xelpIRQBridge=nullptr;
+ // The private loop, timer and spinlock are plugin-lifetime resources.
+}
+static bool xelpIRQSerialize(void *,void *,OSSerialize *serializer) {
+ const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
+ const auto s=xelpIRQState;
+ IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
+ const uint64_t q[]={1,s.pending,s.timeouts,s.foreign,s.unknown,s.retries,s.resolved,s.retired,
+  s.lastSelector,s.lastIdentity,s.delayMS};
+ auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+static void xelpVideoIRQ(void *bridge,uint64_t *events) {
+ auto io=xelpIRQIO(bridge);*events=0;
+ const auto master=io.read(0x190010);
+ if(master&1) {
+  const auto bank=io.read(0x190018);
+  if(bank) {for(auto read:xelpIRQBank0)read(bridge,events,bank);io.write(0x190018,bank);}
+ }
+ // Replace the entire bank1 owner, including VECS: a late VCS identity must
+ // never be consumed by native's position-based VECS reader (or vice versa).
+ const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
+ if((master&2) && xelpIRQEnabled && xelpIRQBridge==bridge) {
+  XELPVideoIRQ::service(io,xelpIRQState,io.read(XELPVideoIRQ::Bank),*events,false);
+  xelpIRQArm();
+ }
+ IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
+}
+}
+
 
 // -wex-reset-trace: record the donor's GPU hang recovery. Each entry is
 // {mach time, event, result, object, arg, 16 registers}; events are enter/exit
@@ -11128,7 +12796,6 @@ static uint8_t *volatile gpuResetStampBase;
 static uint32_t gpuResetStampSeen[64];
 static thread_call_t gpuResetStampCall;
 static volatile uint32_t gpuResetStampForced;
-static void gpuResetTrace(uint32_t event,const void *object,uint64_t arg,uint64_t result);
 static void gpuResetStampSweep(thread_call_param_t,thread_call_param_t) {
  auto base=__atomic_load_n(&gpuResetStampBase,__ATOMIC_ACQUIRE);
  if(!base)return;
@@ -11459,7 +13126,15 @@ static void scanoutRecord(void *resource) {
 static uint64_t scanoutPerformTransaction(void *pipe,void *transaction) {
  __atomic_fetch_add(&scanoutTransactions,1,__ATOMIC_RELAXED);
  if(transaction)for(uint32_t plane=0;plane<2;++plane)scanoutRecord(scanoutPlaneResource(transaction,plane,0));
- return FunctionCast(scanoutPerformTransaction,scanoutOrgTransaction)(pipe,transaction);
+ if(!flipTraceEnabled)return FunctionCast(scanoutPerformTransaction,scanoutOrgTransaction)(pipe,transaction);
+ // -wex-flip-trace: how long the flip call blocks its caller, and the pipe A refresh it was submitted in.
+ const uintptr_t base=display13FBIRQ.base;
+ const uint32_t frame=base && (display13FBIRQ.state.active&1) ?
+  *reinterpret_cast<volatile uint32_t *>(base+FlipTrace::FrameCount) : 0;
+ const auto start=flipTraceNs();
+ const auto result=FunctionCast(scanoutPerformTransaction,scanoutOrgTransaction)(pipe,transaction);
+ flipTrace.submitted(start,flipTraceNs(),frame);
+ return result;
 }
 // Replaces IGAccelResource::isDisplayableIOSurface entirely (storage+0x1CB bit 3);
 // its original starts with a relative call, so the trampoline is never used.
@@ -11493,10 +13168,10 @@ static bool scanoutCoherentInstall(KernelPatcher &patcher,size_t index,mach_vm_a
   *reinterpret_cast<const uint8_t *>(address+0x8107E)==0xE8;
  if(ready) {
   int32_t rel;memcpy(&rel,at+5,sizeof(rel));
-  scanoutGetStorage=reinterpret_cast<void *(*)(void *)>(address+0x751D6+9+int64_t(rel));
+  scanoutGetStorage=reinterpret_cast<void *(*)(void *)>(address+0x751D6+9+static_cast<mach_vm_address_t>(int64_t(rel)));
   // performTransaction's own getPlaneResource(plane,eye) call.
   memcpy(&rel,reinterpret_cast<const uint8_t *>(address+0x8107F),sizeof(rel));
-  scanoutPlaneResource=reinterpret_cast<void *(*)(void *,uint32_t,uint32_t)>(address+0x81083+int64_t(rel));
+  scanoutPlaneResource=reinterpret_cast<void *(*)(void *,uint32_t,uint32_t)>(address+0x81083+static_cast<mach_vm_address_t>(int64_t(rel)));
   KernelPatcher::RouteRequest routes[] {{display,scanoutDisplayable,scanoutOrgDisplayable},
    {transaction,scanoutPerformTransaction,scanoutOrgTransaction}};
   ready=patcher.routeMultiple(index,routes,arrsize(routes),address,size);
@@ -11509,6 +13184,7 @@ static bool scanoutCoherentInstall(KernelPatcher &patcher,size_t index,mach_vm_a
 }
 
 bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+ if(adlnDetected && tglAcceleratorRequested)dsiBackingHooksReady=processDSIBackingHooks(patcher,index,address,size);
  // Framebuffer-only mode must never enter the donor accelerator probe.
  // The bring-up payload omits this bundle; also reject it if already present.
  if (!tglAcceleratorRequested) {
@@ -11522,6 +13198,22 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
   if (ready) ready=patcher.routeMultiple(index,&route,1,address,size);
   IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeNoAccelGuardReady",ready);
   patcher.clearError();return ready;
+ }
+ if(display13FramebufferRequested && !adlnOutputWiring.dsi) {
+    const char *symbol="__ZN18IGAccelDisplayPipe23initFramebufferResourceEjP16IOAccelResource2";
+    const auto target=patcher.solveSymbol(index,symbol,address,size);
+    const uint8_t call[]={0xe8,0xb8,0xfb,0xff,0xff};
+    const uint8_t layout[]={0x45,0x89,0xaf,0x94,0x01,0,0,0x41,0x89,0x87,0x90,0x01,0,0};
+    const uint8_t aperture[]={0x31,0xf6,0xff,0x90,0xa8,0x09,0,0};
+    const bool known=size>0x7f435 && target==address+0x7f160 &&
+        !memcmp(reinterpret_cast<void *>(address+0x7f2dd),call,sizeof(call)) &&
+        !memcmp(reinterpret_cast<void *>(address+0x7ef87),layout,sizeof(layout)) &&
+        !memcmp(reinterpret_cast<void *>(address+0x7f34c),aperture,sizeof(aperture));
+    patcher.clearError();
+    KernelPatcher::RouteRequest route(symbol,wrapBootResourceInit,orgBootResourceInit);
+    const bool ready=known && patcher.routeMultiple(index,&route,1,address,size);
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXBootResourceHookReady",ready);
+    patcher.clearError();
  }
  const bool surfaceABIReady=tglInstallSonomaSurfaceABI(patcher,index,address,size,false);
  IORegistryEntry::getRegistryRoot()->setProperty("TGLSonomaSurfaceAcceleratorReady",surfaceABIReady);
@@ -11665,7 +13357,8 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			uint8_t urbReplaceAlderLakeN[] {0x83,0xFE,0x01,0x75,0x59,0x83,0xFA,0x04,0x75,0x54,0x41,0xC7,0x87,0x64,0x11,0x00,0x00,0x04,0x00,0x00,0x00};
 			if (adlnDetected) { urbReplaceAlderLakeN[7]=adlnNativeSubslices;urbReplaceAlderLakeN[17]=adlnL3Banks; }
             if(display12SmallGTDetected) {urbReplaceAlderLakeN[7]=display12SmallGT.nativeSubslices;urbReplaceAlderLakeN[17]=display12SmallGT.l3Banks;}
-			const auto urbReplacement = (adlnDetected || XELP::display12SmallGT(xeProfile.gt)) ? urbReplaceAlderLakeN :
+            if(tglGT2Detected) {urbReplaceAlderLakeN[7]=tglGT2Resources.nativeSubslices;urbReplaceAlderLakeN[17]=tglGT2Resources.l3Banks;}
+			const auto urbReplacement = (adlnDetected || XELP::display12SmallGT(xeProfile.gt) || tglGT2Detected) ? urbReplaceAlderLakeN :
 				(xeProfile.gt==XELP::GT::TGLG4 ? urbReplaceG4 : urbReplace);
 			auto gpuInfo=patcher.solveSymbol<mach_vm_address_t>(index,
 				"__ZN16IntelAccelerator10getGPUInfoEv",address,size);
@@ -11679,6 +13372,32 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				urbReady=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(urbSite,urbReplacement,sizeof(urbFind));
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLURBBankTopologyReady",urbReady);
+            // getGPUInfo enumerates physical engines from 0x9140. Keep its mask
+            // and descriptors. Select that same engine for the startup context
+            // and for each media client's ring before native FIFO allocation.
+            bool videoRoutingReady = !mobilePrimaryVCS2;
+            if (mobilePrimaryVCS2 && urbReady && size > 0xBE8AC) {
+                const uint8_t testVCS0[] {0x41,0xF6,0x85,0,0x13,0,0,8};
+                const uint8_t testVCS2[] {0x41,0xF6,0x85,0,0x13,0,0,16};
+                const uint8_t context0[] {3,0,8,0,1,0,0,0,0,0,0,0};
+                const uint8_t context2[] {4,0,8,0,1,0,0,0,2,0,0,0};
+                auto startup = reinterpret_cast<uint8_t *>(address+0x25C8E);
+                auto systemContext = reinterpret_cast<uint8_t *>(address+0xB09B0);
+                auto mediaContext = reinterpret_cast<uint8_t *>(address+0xBE8A0);
+                if (!memcmp(startup,testVCS0,sizeof(testVCS0)) &&
+                    !memcmp(systemContext,context0,sizeof(context0)) &&
+                    !memcmp(mediaContext,context0,sizeof(context0))) {
+                    auto replace = [&](uint8_t *site,const uint8_t *from,const uint8_t *to,size_t length) {
+                        KernelPatcher::LookupPatch patch {currentGraphics,from,to,length,1};
+                        patcher.clearError();
+                        patcher.applyLookupPatch(&patch,site,length+1);
+                        return patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,to,length);
+                    };
+                    videoRoutingReady = replace(startup,testVCS0,testVCS2,sizeof(testVCS0)) &&
+                        replace(systemContext,context0,context2,sizeof(context0)) &&
+                        replace(mediaContext,context0,context2,sizeof(context0));
+                }
+            }
 			patcher.clearError();
 			// r124: resolve_ccs places its state at cursor+4096-alignedSize,
 			// but asks the pool for only two DWORDs. After the 0x9B8-byte init
@@ -11710,7 +13429,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// but requests only the *remaining* pool space, so the pool never
 			// rotates before the emitter runs across its mapped 4 KiB page.
 			// Reserve the full usable page, as for the r124 color resolver.
-			const uint8_t hizFind[] {0x48,0x8B,0xB3,0x50,0x18,0,0,0x48,0x2B,0xB3,0x58,0x18,0,0,0x48,0xC1,0xEE,0x02,0x83,0xC6,0xFE};
+			static const uint8_t hizFind[] {0x48,0x8B,0xB3,0x50,0x18,0,0,0x48,0x2B,0xB3,0x58,0x18,0,0,0x48,0xC1,0xEE,0x02,0x83,0xC6,0xFE};
 			uint8_t hizReplace[sizeof(hizFind)];memset(hizReplace,0x90,sizeof(hizReplace));
 			hizReplace[0]=0xBE;hizReplace[1]=0xFE;hizReplace[2]=0x03;hizReplace[3]=0;hizReplace[4]=0;
 			auto hizSite=reinterpret_cast<uint8_t *>(address+0x85AFA);
@@ -11726,6 +13445,32 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLHiZPageReservationReady",hizReady);
 			patcher.clearError();
+            const bool heapDepthReady=hizReady && installTGLHeapDepthResolve(patcher,currentGraphics,index,address,size);
+            IORegistryEntry::getRegistryRoot()->setProperty("TGLHeapDepthResolveReady",heapDepthReady);
+            const bool pushWaitReady=installTGLSchedulerPush(patcher,index,address,size);
+            installTGLVDEnc(patcher,index,address,size);
+            // A deferred render must be submitted before the copy decoder reads
+            // its resource events. Native fill and buffer-copy tokens already
+            // replay here; texture-copy otherwise does so only for CCS/dirty
+            // resolve paths. Keep native events, validation and engine selection.
+            const char *blitExecute="__ZN21IntelMTLBlitFunctions7executeEN12IntelMTLBlit7eTokensER19IGAccelCommandQueueR26IGAccelSegmentResourceListRK20IOAccelKernelCommandR24IGAccelCommandDescriptorR13IGHeapsAccessR22IOGraphicsAccelerator2R17IGHardwareContextR12IOAccelEvent";
+            static const uint8_t blitExecuteHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xEC,0xD8,0x01,0,0};
+            static const uint8_t replayHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x48,0x4C,0x8B,0xBF,0x48,0x07,0,0};
+            static const uint8_t textureCopyHeader[] {0x41,0x83,0x7D,0x04,0x38,0x0F,0x85,0x52,0x02,0,0};
+            bool blitCopyReady=size>0x5B018 &&
+                patcher.solveSymbol<mach_vm_address_t>(index,blitExecute,address,size)==address+0x59950 &&
+                !memcmp(reinterpret_cast<void *>(address+0x59950),blitExecuteHead,sizeof(blitExecuteHead)) &&
+                !memcmp(reinterpret_cast<void *>(address+0x5ADAC),replayHead,sizeof(replayHead)) &&
+                !memcmp(reinterpret_cast<void *>(address+0x59A0A),textureCopyHeader,sizeof(textureCopyHeader));
+            patcher.clearError();
+            if (blitCopyReady) {
+                tglMTLBlitReplay=address+0x5ADAC;
+                KernelPatcher::RouteRequest routes[] {{blitExecute,wrapTGLMTLBlitExecute,orgTGLMTLBlitExecute}};
+                blitCopyReady=patcher.routeMultiple(index,routes,arrsize(routes),address,size);
+            }
+            if (!blitCopyReady) tglMTLBlitReplay=0;
+            patcher.clearError();
+            IORegistryEntry::getRegistryRoot()->setProperty("TGLBlitCopyReplayReady",blitCopyReady);
 			// The original block emits type2 with Fast Clear Enable=0, a
 			// forbidden pairing. Only this exact emitter's type2 gains bit8.
 			const uint8_t ccsPSBlock[] {0xC1,0xE0,0x06,0x83,0xC8,0x02,0x66,0x41,0x89,0x87,0xA0,0,0,0,0x66,0x41,0xC7,0x87,0xA2,0,0,0,0x80,0x1F};
@@ -11927,6 +13672,43 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				auto loadSite=reinterpret_cast<uint8_t *>(address+0x3AA02);
 				hostOK=hostOK && size>0x3AA47 && !memcmp(loadSite,loadBlock,sizeof(loadBlock));
 				if (hostOK) hostOK=patcher.routeMultiple(index,host,arrsize(host),address,size);
+                // Qualify the complete parent bank owner, its native bank0
+                // readers and service consumer before installing retry ownership.
+                if(hostOK) {
+                 const char *symbol="__ZN17IGInterruptBridge22readAndClearInterruptsER8IGBitSetILm46EE";
+                 const uint8_t head[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53};
+                 const uint8_t tail[]={0x44,0x89,0xb8,0x1c,0,0x19,0};
+                 const char *readers[]={
+                  "__ZN17IGInterruptBridge25readAndClearRCSInterruptsER8IGBitSetILm46EEj",
+                  "__ZN17IGInterruptBridge25readAndClearCCSInterruptsER8IGBitSetILm46EEj",
+                  "__ZN17IGInterruptBridge25readAndClearBCSInterruptsER8IGBitSetILm46EEj",
+                  "__ZN17IGInterruptBridge25readAndClearGuCInterruptsER8IGBitSetILm46EEj"};
+                 const uint32_t offsets[]={0x4b0c0,0x4b116,0x4b16c,0x4b1c2};
+                 hostOK=size>0x4B480 &&
+                  patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size)==address+0x4AFF0 &&
+                  !memcmp(reinterpret_cast<void *>(address+0x4AFF0),head,sizeof(head)) &&
+                  !memcmp(reinterpret_cast<void *>(address+0x4B0AF),tail,sizeof(tail));
+                 for(unsigned n=0;n<4 && hostOK;++n) {
+                  const auto method=patcher.solveSymbol<mach_vm_address_t>(index,readers[n],address,size);
+                  hostOK=method==address+offsets[n];xelpIRQBank0[n]=reinterpret_cast<XELPIRQRead>(method);
+                 }
+                 const auto service=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN17IGInterruptBridge17serviceInterruptsERK8IGBitSetILm46EE",address,size);
+                 const auto wake=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator22SafeForceWakeInterruptEbj",address,size);
+                 hostOK=hostOK && service==address+0x4B3A0 && wake==address+0x2DA26;
+                 xelpIRQDispatch=reinterpret_cast<decltype(xelpIRQDispatch)>(service);
+                 xelpIRQWake=reinterpret_cast<decltype(xelpIRQWake)>(wake);
+                 patcher.clearError();
+                 KernelPatcher::RouteRequest videoIRQ {symbol,xelpVideoIRQ};
+                 if(hostOK && xelpIRQPrepare()) {
+                  hostOK=patcher.routeMultiple(index,&videoIRQ,1,address,size);
+                  xelpIRQInstalled=hostOK;
+                 }
+                 if(xelpIRQInstalled)if(auto live=OSSerializer::forTarget(nullptr,xelpIRQSerialize)) {
+                  IORegistryEntry::getRegistryRoot()->setProperty("XELPVideoIRQState",live);live->release();
+                 }
+                 patcher.clearError();
+                }
+
                 if (hostOK && adlnDetected) {
                  KernelPatcher::RouteRequest wake {"__ZN16IntelAccelerator26SafeForceWakeMultithreadedEbjj",wrapAlderLakeNExecutionWake,orgAlderLakeNExecutionWake};
                  hostOK=patcher.routeMultiple(index,&wake,1,address,size);
@@ -12391,12 +14173,11 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			// target returns after native reset/resume; its lower-level reset still
 			// performs context replay. Port that CALLER contract only. No changed
 			// completion values, queue drops, hardware reset or panic entry points.
-			// The same donor caller also stalls the accelerator resource lock on
-			// this Tahoe kernel. Keep the OS-family and exact donor guards: only the
-			// recovery caller changes; native reset/replay still owns completion.
-			const bool recoveryRequested=checkKernelArgument("-disablegfxfirmware") &&
-				((XELP::kernelOS(version)==XELP::OS::BigSur) ||
-				 (XELP::kernelOS(version)==XELP::OS::Tahoe));
+			// A successful Blit reset has a bounded native completion path. Retain
+			// that one stamp without the retry path. Other engines and failed
+			// resets keep the single-pass reset/account/resume contract.
+			// Select by firmware mode and exact donor ABI, not host OS or machine.
+			const bool recoveryRequested=checkKernelArgument("-disablegfxfirmware");
 			bool recoveryOK=!recoveryRequested;
 			if (recoveryRequested) {
 				const char *recovery="__ZN18IGAccelFIFOChannel22resetHardwareAndReplayEv";
@@ -12405,14 +14186,48 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 					0x49,0x8B,0x76,0x20,0x48,0x8B,0x9E,0xB8,0,0,0};
 				const uint8_t failedAndResume[] {0xFF,0x83,0x7C,0x01,0,0,0x49,0x8B,0x47,0x18,0x48,0x8B,0xB8,0x50,0x12,0,0,
 					0x48,0x8B,0x07,0xFF,0x90,0x80,0x01,0,0};
-				recoveryOK=hostOK && size>0xDF668 &&
+				const uint8_t successDispatch[] {0xFF,0x90,0x68,0x01,0,0,0x84,0xC0,0x74,0x09,0x41,0x80,0x7E,0x40,0,0x74,0x08,0xEB,0x72};
+				const uint8_t successPath[] {0x49,0x8B,0x47,0x18,0x48,0x8B,0xB8,0x50,0x12,0,0,0x48,0x8B,0x07,0xFF,0x90,0x80,0x01,0,0,
+					0x48,0x85,0xDB,0x74,0xDA,0x49,0x8B,0x47,0x18,0x48,0x8B,0xB8,0x80,0x03,0,0,0x8B,0x73,0x20,0x48,0x8B,0x07,0xFF,0x90,0xD8,0x01,0,0,
+					0x48,0x89,0xDF,0xE8,0xFD,0xF9,0xFF,0xFF,0x8B,0x93,0x78,0x01,0,0,0x48,0x8D,0x75,0xD8,0x4C,0x89,0xF7,0xB9,0x40,0x42,0x0F,0,
+					0xE8,0xC4,0x54,0xFF,0xFF,0x84,0xC0,0x74,0xA0,0xFF,0x83,0x7C,0x01,0,0,0xEB,0x98};
+				const uint8_t submitHead[] {0x55,0x48,0x89,0xE5,0x41,0x56,0x53,0x48,0x83,0xEC,0x10,0x48,0x8B,0x47,0x18,0xF6,0x80,0x78,0x0C,0,0,0x02};
+				const auto submit=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN18IGAccelFIFOChannel18submitStampCommandEv",address,size);
+				// hostOK already qualifies and routes this exact sleep entry. Call
+				// the routed entry, as the native E8 does, not the saved trampoline.
+				recoveryOK=hostOK && orgTGLHostWait && size>0xDF668 && submit==address+0x4C506 &&
 					patcher.solveSymbol<mach_vm_address_t>(index,recovery,address,size)==address+0x4CA1E &&
 					patcher.solveSymbol<mach_vm_address_t>(index,"__ZN20IGHardwareRingBuffer19resetGraphicsEngineEP17IGHardwareContext",address,size)==address+0x43576 &&
 					patcher.solveSymbol<mach_vm_address_t>(index,"__ZN12IGScheduler56resumeEv",address,size)==address+0x3906C &&
 					!memcmp(reinterpret_cast<void *>(address+0x4CA1E),head,sizeof(head)) &&
-					!memcmp(reinterpret_cast<void *>(address+0x4CA5F),failedAndResume,sizeof(failedAndResume));
+					!memcmp(reinterpret_cast<void *>(address+0x4CA5F),failedAndResume,sizeof(failedAndResume)) &&
+					!memcmp(reinterpret_cast<void *>(address+0x4CA4C),successDispatch,sizeof(successDispatch)) &&
+					!memcmp(reinterpret_cast<void *>(address+0x4CAD1),successPath,sizeof(successPath)) &&
+					!memcmp(reinterpret_cast<void *>(submit),submitHead,sizeof(submitHead));
 				patcher.clearError();
 				if (recoveryOK) {
+					// The native poll loses GDRST bits above bit 7 and can wait
+					// indefinitely. Preserve its exact entry/continuations, including
+					// scratch handling, and use its false exit on an unacknowledged reset.
+					static const uint8_t poll[] {0x4c,0x8d,0x3d,0xff,0x84,0x10,0x00,0x8b,0x88,0x1c,0x94,0x00,0x00,0x0f,0xb6,0xd9,0x8b,0x88,0xc4,0xce,0x00,0x00,0xf6,0xc1,0x01,0x74,0x1d,0xc7,0x80,0x00,0x41,0x00,0x00,0xb1,0xb1,0xf0,0xf0,0xc7,0x80,0x04,0x41,0x00,0x00,0xb2,0xb2,0xf0,0xf0,0x83,0xe1,0xfe,0x89,0x88,0xc4,0xce,0x00,0x00,0x4c,0x89,0xff,0x31,0xf6,0xba,0x0a,0x00,0x00,0x00,0xb9,0xe8,0x03,0x00,0x00,0xe8,0x00,0x00,0x00,0x00,0x31,0xff,0xe8,0x00,0x00,0x00,0x00,0x41,0x85,0x5c,0x24,0x70};
+					const int64_t delta=reinterpret_cast<int64_t>(tglResetPollBridge)-static_cast<int64_t>(address+0x43783);
+					static const uint8_t done[]{0x49,0x8b,0x44,0x24,0x50,0x75,0xa8,0xc7,0x80,0x08,0x4a,0,0,0,0,4,0};
+					// The two imported call displacements are relocated by the kernel.
+					recoveryOK=!memcmp(reinterpret_cast<void *>(address+0x4377e),poll,72) &&
+						!memcmp(reinterpret_cast<void *>(address+0x437ca),poll+76,3) &&
+						!memcmp(reinterpret_cast<void *>(address+0x437d1),poll+83,5) &&
+						!memcmp(reinterpret_cast<void *>(address+0x437d6),done,sizeof(done)) && delta>=INT32_MIN && delta<=INT32_MAX;
+					if(recoveryOK) {
+						tglResetPollSuccess=address+0x437dd;tglResetPollFailure=address+0x4374c;
+						uint8_t branch[5]{0xe9};const auto relative=static_cast<int32_t>(delta);memcpy(branch+1,&relative,4);
+						patcher.routeBlock(address+0x4377e,branch,sizeof(branch));
+						recoveryOK=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(reinterpret_cast<void *>(address+0x4377e),branch,sizeof(branch));
+					}
+					patcher.clearError();
+				}
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLResetDomainPollReady",recoveryOK);
+				if (recoveryOK) {
+					tglRecoveryStamp={reinterpret_cast<TGLRecovery::SubmitStamp>(submit),reinterpret_cast<TGLRecovery::WaitStamp>(address+0x41FE4)};
 					KernelPatcher::RouteRequest hook[] {{recovery,wrapTGLRecovery,orgTGLRecovery}};
 					recoveryOK=patcher.routeMultiple(index,hook,arrsize(hook),address,size);
 				}
@@ -12422,13 +14237,113 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassReady",recoveryRequested && recoveryOK);
-			tglAcceleratorReady = surfaceABIReady && adlnObserved && skuReady && urbReady && ccsReady && hizReady && ccsPSReady && ggttOK && observed && ok && gucOK && dmaWriteOK && hostOK && scratchOK && blitInitOK && tglMMIOUCReady && copyOK && auxAlignOK && iosCCSOK && ffModeOK && cpsOK && flushOK && tlbPreparserOK && semaphoreTLBOK && hangOK && recoveryOK && completionCacheOK && contextCacheOK;
+			// These resource checks also precede probe/start. Include them in
+			// admission reporting so an installed patch set cannot hide an
+			// accelerator rejected before either native lifecycle callback.
+			const bool resourcesReady=(!tglGT2Detected || tglGT2Ready) &&
+				(!display12SmallGTDetected || display12SmallGTReady);
+			tglAcceleratorReady = resourcesReady && surfaceABIReady && adlnObserved && skuReady && urbReady && videoRoutingReady && ccsReady && hizReady && heapDepthReady && blitCopyReady && pushWaitReady && ccsPSReady && ggttOK && observed && ok && gucOK && dmaWriteOK && hostOK && scratchOK && blitInitOK && tglMMIOUCReady && copyOK && auxAlignOK && iosCCSOK && ffModeOK && cpsOK && flushOK && tlbPreparserOK && semaphoreTLBOK && hangOK && recoveryOK && completionCacheOK && contextCacheOK;
 			// r201: resource/copy diagnostics are absent, not admission requirements.
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLResourceDiagnosticsRemoved",true);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLAcceleratorAdmissionReady", tglAcceleratorReady);
 			patcher.clearError();
    tglRecordStartOrder(2,nullptr);
 			return true;
+}
+
+bool XE::processDisplay13Shutdown(KernelPatcher &p,size_t index,mach_vm_address_t address,size_t size) {
+ const char *symbol="__ZN31AppleIntelFramebufferController10hwShutdownEP21AppleIntelFramebuffer";
+ const uint8_t entry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x18};
+ const uint8_t powerCall[]={0xe8,0x3b,0x97,0,0};
+ const auto target=p.solveSymbol<mach_vm_address_t>(index,symbol,address,size);p.clearError();
+ const auto delta=static_cast<int64_t>(reinterpret_cast<uintptr_t>(wrapDisplay13Shutdown)-(target+5));
+ bool known=size>0x51d4b && target==address+0x5173a &&
+  !memcmp(reinterpret_cast<const void *>(target),entry,sizeof(entry)) &&
+  !memcmp(reinterpret_cast<const void *>(address+0x51d24),powerCall,sizeof(powerCall)) && delta==static_cast<int32_t>(delta);
+ if(known) {
+  KernelPatcher::RouteRequest route(symbol,wrapDisplay13Shutdown,orgDisplay13Shutdown);
+  known=p.routeMultipleShort(index,&route,1,address,size);p.clearError();
+  if(known)display13ShutdownPowerCaller=address+0x51d29;
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13ShutdownReady",known);
+ return known;
+}
+
+void XE::finishDisplay13TCShutdown(void *controller) {
+ auto self=callbackXE;auto &c=display13FBPower;
+ if(!c.lock || !self->display13FBTCHooksReady)return;
+ IOLockLock(c.lock);
+ if(controller!=c.controller || !c.tcSupported || !c.bridge.begun || c.bridge.state.suspended) {IOLockUnlock(c.lock);return;}
+ // Native mode0 resets the port outside the owner lock. Serialize against
+ // hotplug on the same workloop, using the existing nonblocking gate API.
+ auto gate=c.workLoop;bool acquired=false;
+ bool gated=gate && Display13FBMemory::field<IOWorkLoop *>(controller,0xE00)==gate &&
+  self->adlnWorkLoopInGate && self->adlnWorkLoopTryClose && self->adlnWorkLoopOpen;
+ if(gated && !reinterpret_cast<bool (*)(const IOWorkLoop *)>(self->adlnWorkLoopInGate)(gate))
+  gated=acquired=reinterpret_cast<bool (*)(IOWorkLoop *)>(self->adlnWorkLoopTryClose)(gate);
+ uint32_t record[8] {1,static_cast<uint32_t>(gated),0,0,0,0,0,0};
+ if(gated)for(unsigned tc=0;tc<4;++tc) {
+  auto port=c.tcObject[tc];
+  // Other framebuffers may not have shut down yet. Their live references
+  // remain intact; a later hwShutdown handles them after link/PLL stop.
+  if(!port || c.tcBusy[tc] || c.tcSignalReady[tc] ||
+     c.bridge.nativeDDIRefs(tc+3) || c.bridge.nativeAUXRefs(tc+3))continue;
+  port->retain();record[2]|=1U<<tc;IOLockUnlock(c.lock);
+  const auto result=wrapDisplay13TCMode(port,0);port->release();IOLockLock(c.lock);
+  record[4+tc]=result;if(!result)record[3]|=1U<<tc;
+ }
+ IOLockUnlock(c.lock);
+ if(acquired)reinterpret_cast<void (*)(IOWorkLoop *)>(self->adlnWorkLoopOpen)(gate);
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13TCShutdown",record,sizeof(record));
+}
+
+uint32_t XE::wrapDisplay13Shutdown(void *controller,void *fb) {
+ const auto result=FunctionCast(wrapDisplay13Shutdown,callbackXE->orgDisplay13Shutdown)(controller,fb);
+ // hwShutdown is called by the donor only for system power-off/restart.
+ // A disconnected sink's hotplug path already does this; a connected sink
+ // still needs mode0 after its scanout/link stop, even while another FB lives.
+ if(!result)finishDisplay13TCShutdown(controller);
+ return result;
+}
+
+// DP_TRAINING_AUX_RD_INTERVAL belongs to the receiver caps selected by the
+// donor. Its top bit advertises extended caps; only bits 6:0 encode the delay.
+static bool installDPTrainingInterval(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ const auto fn=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN14AppleIntelPort11getDPCDInfoEv",address,size);
+ patcher.clearError();
+ if(fn!=address+0x1de0e || size<0x1e97c)return false;
+ const auto image=reinterpret_cast<const uint8_t *>(address);
+ const uint8_t frame[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0x98,0,0,0};
+ const uint8_t selected[]={0x48,0x8b,0x45,0xa0,0x48,0x8b,0x4d,0xa8,0x48,0x89,0x4b,8,0x48,0x89,3,0x44,0x88,0x73,8};
+ const uint8_t save[]={0x48,0x89,0x9d,0x48,0xff,0xff,0xff,0x4c,0x89,0xa5,0x60,0xff,0xff,0xff};
+ const uint8_t restore[]={0x4c,0x8b,0xb5,0x60,0xff,0xff,0xff,0x48,0x8b,0x9d,0x48,0xff,0xff,0xff};
+ const uint8_t store[]={0x8a,0x45,0xc0,0x24,3,0x41,0x88,0x87,0xf9,0,0,0,
+                        0x8a,0x45,0xc1,0x41,0x88,0x87,0xfa,0,0,0};
+ if(memcmp(image+0x1de0e,frame,sizeof(frame)) || memcmp(image+0x1dfac,selected,sizeof(selected)) ||
+    memcmp(image+0x1dfc9,save,sizeof(save)) || memcmp(image+0x1e890,restore,sizeof(restore)) ||
+    memcmp(image+0x1e964,store,sizeof(store)) || image[0x1e97a]!=0x84 || image[0x1e97b]!=0xdb)return false;
+
+ // At the base/extended join, [rbp-0x40] holds the effective block. BL is
+ // the donor's selection flag. Carry byte 14 in BH alongside it, through
+ // the same stack spill/reload. RSP = RBP-0xc0 throughout these two spills.
+ const uint8_t capture[]={0x8a,0x7d,0xce,                     // mov bh,[rbp-0x32]
+                          0x48,0x89,0x5c,0x24,8,              // mov [rsp+8],rbx
+                          0x4c,0x89,0x64,0x24,0x20,0x90};     // mov [rsp+0x20],r12
+ // Keep the donor's separate AUX read for byte 0x0d and its two low bits.
+ // Cache the interval from the successful capability read even when that
+ // later transaction fails or returns different basic receiver capabilities.
+ const uint8_t cache[]={0x8a,0x45,0xc0,                       // mov al,[rbp-0x40]
+                        0x88,0xfc,                            // mov ah,bh
+                        0x66,0x25,3,0x7f,                     // and ax,0x7f03
+                        0x66,0x41,0x89,0x87,0xf9,0,0,0,      // mov [r15+0xf9],ax
+                        0x90,0x90,0x90,0x90,0x90};
+ static_assert(sizeof(capture)==sizeof(save) && sizeof(cache)==sizeof(store),"DPCD interval patch size");
+ patcher.routeBlock(address+0x1dfc9,capture,sizeof(capture));
+ patcher.clearError();
+ if(memcmp(image+0x1dfc9,capture,sizeof(capture)))return false;
+ patcher.routeBlock(address+0x1e964,cache,sizeof(cache));
+ patcher.clearError();
+ return !memcmp(image+0x1e964,cache,sizeof(cache));
 }
 
 // One entry owns donor ABI/lifecycle repairs for every hardware backend.
@@ -12444,6 +14359,10 @@ bool XE::processFramebufferKext(KernelPatcher &patcher,size_t index,mach_vm_addr
  KernelPatcher::RouteRequest gate(symbol,wrapFramebufferStart,orgFramebufferStart);
  const bool routed=patcher.routeMultiple(index,&gate,1,address,size);patcher.clearError();
  if(!routed)return false;
+ if(display13FramebufferRequested)
+  processDisplay13Shutdown(patcher,index,address,size);
+
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXDPTrainingIntervalReady",installDPTrainingInterval(patcher,index,address,size));
  framebufferDonorCommonReady=processFramebufferCommon(patcher,index,address,size);
  // Install hardware routes even after a common failure so their diagnostics
  // remain available. The common start gate never enters native startup then.
@@ -12466,7 +14385,7 @@ bool XE::processFramebufferCommon(KernelPatcher &patcher,size_t index,mach_vm_ad
  patcher.clearError();
  if(probe) {
   // Slot repair is common; the target retains the existing hardware adapter.
-  auto replacement=display13FramebufferRequested ? xelpProviderProbe : reinterpret_cast<mach_vm_address_t>(wrapTGLProbePort);
+  auto replacement=display13FramebufferRequested ? reinterpret_cast<mach_vm_address_t>(wrapDisplay13ProbeMode) : reinterpret_cast<mach_vm_address_t>(wrapTGLProbePort);
   patcher.routeBlock(table+0x188,reinterpret_cast<uint8_t *>(&replacement),sizeof(replacement));
   probe=patcher.getError()==KernelPatcher::Error::NoError && *reinterpret_cast<mach_vm_address_t *>(table+0x188)==replacement;
   patcher.clearError();
@@ -12520,8 +14439,13 @@ bool XE::wrapFramebufferStart(IOService *that,IOService *provider) {
  IORecursiveLockUnlock(s->tglPathPoolLock);
  if(comboClockTransaction.lock) {
   IORecursiveLockLock(comboClockTransaction.lock);
-  comboClockTransaction.allocation={};
+  const bool reset=comboClockTransaction.allocation.reset();
   IORecursiveLockUnlock(comboClockTransaction.lock);
+  if(!reset) {
+   IORecursiveLockLock(s->tglPathPoolLock);s->framebufferStartInProgress=false;IORecursiveLockUnlock(s->tglPathPoolLock);
+   if(that)that->setProperty("WEXFramebufferRetainedClockOwner",true);
+   return false;
+  }
  }
  const bool native=s->display13FramebufferRequested ? wrapDisplay13FramebufferStart(that,provider) : wrapTGLFramebufferStart(that,provider);
  IORecursiveLockLock(s->tglPathPoolLock);
@@ -12578,9 +14502,9 @@ XELP::LinkRequirements XE::framebufferLinkRequirements(void *port,uint32_t mode)
  using R=XELP::LinkRequirements;
  if(self->display13FramebufferRequested) {
   if(!Display13FBTopology::selected(self->adlnPlatform,config,self->adlnOutputWiring) ||
-     mode!=(ddi>=3?4U:1U))return req;
+     mode!=(ddi>=3?((self->adlnOutputWiring.typeC&(1U<<ddi))?3U:4U):1U))return req;
   req={self->xeProfile.display,ddi>=3?R::PHY::TC:R::PHY::Combo,
-   (self->adlnOutputWiring.dp&(1U<<ddi))?R::Protocol::FixedDP:R::Protocol::HDMI};
+   (self->adlnOutputWiring.links()&(1U<<ddi))?R::Protocol::FixedDP:R::Protocol::HDMI};
  } else {
   // ADL-S TC-numbered DDIs are Combo; native mode alone is not a PHY ID.
   const bool bound=config==reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(self->tglPlatformCopy)+0x20+24*ddi);
@@ -12818,34 +14742,6 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				patcher.clearError();
 			}
 			{
-				// getDPCDInfo stores MAX_LANE_COUNT bit7 at port+0x10,
-				// but setupPort defaults enhanced framing to !MST.
-				static const uint8_t capability[] {
-					0x41,0xc6,0x47,0x10,0x00,0x41,0x38,0x57,0x0e,0x75,0x0e,
-					0x48,0xff,0x05,0xb6,0x89,0x0b,0x00,0x41,0x80,0x7f,0x0d,0x00,
-					0x74,0x0e,0x48,0xff,0x05,0xa0,0x89,0x0b,0x00,0xc0,0xe8,0x07,0x41,0x88,0x47,0x10};
-				static const uint8_t selection[] {
-					0x0f,0xb6,0x43,0x1e,0x48,0x01,0x05,0x66,0xad,0x0b,0x00,
-					0x34,0x01,0x88,0x83,0x1a,0x01,0x00,0x00};
-				// The same port field is sent to DPCD EDP_CONFIGURATION_SET.
-				static const uint8_t alternateSR[] {
-					0x41,0x0f,0xb6,0x85,0x18,0x01,0x00,0x00,
-					0x48,0x01,0x05,0x8e,0xa8,0x0b,0x00,0x48,0x8d,0x55,0xca,
-					0x88,0x02,0x4c,0x89,0xef,0xbe,0x0a,0x01,0x00,0x00,
-					0xb9,0x01,0x00,0x00,0x00,0xe8,0x16,0x12,0x00,0x00};
-				const auto info = patcher.solveSymbol<mach_vm_address_t>(index,
-					"__ZN14AppleIntelPort11getDPCDInfoEv", address, size);
-				const auto setup = patcher.solveSymbol<mach_vm_address_t>(index,
-					"__ZN14AppleIntelPort9setupPortEv", address, size);
-				tglSinkFramingReady = size >= 0x1E34F && info == address + 0x1DE0E &&
-					setup == address + 0x1B588 &&
-					!memcmp(reinterpret_cast<void *>(address + 0x1E328), capability, sizeof(capability)) &&
-					!memcmp(reinterpret_cast<void *>(address + 0x1B607), selection, sizeof(selection)) &&
-					!memcmp(reinterpret_cast<void *>(address + 0x1BC73), alternateSR, sizeof(alternateSR));
-				IORegistryEntry::getRegistryRoot()->setProperty("TGLSinkFramingReady", tglSinkFramingReady);
-				patcher.clearError();
-			}
-			{
 				const auto fn = patcher.solveSymbol<mach_vm_address_t>(index,
 					"__ZN19AppleIntelPowerWell22hwSetPowerWellStateAuxEbj", address, size);
 				const uint32_t ends[] {0x5CAB6,0x5CAF5,0x5D0C9,0x5D108};
@@ -12911,134 +14807,8 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				patcher.clearError();
 			}
 
-			if (tglActive) {
-				// The donor copies a complete timing before this callback, then maps
-				// its depth and computes lanes/M/N/dither. Clamp that copy, never an
-				// already-running plane or the framebuffer's pixel format.
-				const char *symbol="__ZN31AppleIntelFramebufferController21configureModeSetHooksEP21AppleIntelFramebufferP29IODetailedTimingInformationV2";
-				const uint8_t entry[]={0x55,0x48,0x89,0xE5,0x41,0x56,0x53,0x49,0x89,0xD6,0x48,0x89,0xF3,0x48,0xFF,0x05,0xA2,0xF7,0x08,0x00};
-				const uint8_t call[]={0x4C,0x89,0xF6,0x48,0x89,0xDA,0xE8,0x24,0x07,0x00,0x00};
-				const auto target=patcher.solveSymbol(index,symbol,address,size);
-				const bool known=size>0x50420 && target==address+0x50142 &&
-					!memcmp(reinterpret_cast<void *>(target),entry,sizeof(entry)) &&
-					!memcmp(reinterpret_cast<void *>(address+0x4FA13),call,sizeof(call));
-				KernelPatcher::RouteRequest route(symbol,wrapTGLModeTiming,orgTGLModeTiming);
-				tglPanelDepthReady=known && patcher.routeMultiple(index,&route,1,address,size);
-				IORegistryEntry::getRegistryRoot()->setProperty("TGLPanelDepthReady",tglPanelDepthReady);
-				patcher.clearError();
-			}
+            processNativePanel(patcher,index,address,size);
 
-   if(tglActive) {
-    // PANEL_TIMING_INSTALL: exact property writer and its native consumer.
-    const char *symbol="__ZN31AppleIntelFramebufferController26hwGetPanelTimingPropertiesEv";
-    const uint8_t entry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x53,0x50,0x48,0x89,0xfb,0x48,0xff,0x05,0x08,0x60,0x09,0x00};
-    const uint8_t call[]={0xe8,0xb5,0x4c,0x00,0x00,0x8b,0x93,0x48,0x15,0x00,0x00};
-    const auto target=patcher.solveSymbol(index,symbol,address,size);
-    const auto config=patcher.solveSymbol(index,"__ZN31AppleIntelFramebufferController21hwSetPanelPowerConfigEj",address,size);
-    const bool known=size>=0x48651 && target==address+0x4848c && config==address+0x437a6 &&
-     !memcmp(reinterpret_cast<void *>(target),entry,sizeof(entry)) &&
-     !memcmp(reinterpret_cast<void *>(address+0x437d2),call,sizeof(call));
-    KernelPatcher::RouteRequest routes[] {
-     {symbol,wrapTGLPanelTiming,orgTGLPanelTiming},
-     {"__ZN31AppleIntelFramebufferController21hwSetPanelPowerConfigEj",wrapTGLPanelConfig,orgTGLPanelConfig}
-    };
-    tglPanelTimingReady=known && patcher.routeMultiple(index,routes,2,address,size);
-    IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelTimingReady",tglPanelTimingReady);
-    patcher.clearError();
-    // PANEL_TIMING_INSTALL_END
-   }
-
-   if(adlsDisplaySelected) {
-    // ADLS_PANEL_PWM_INSTALL: preflight the native lifecycle and PWM enable site.
-    const char *light="__ZN31AppleIntelFramebufferController10LightUpEDPEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2";
-    const char *brightness="__ZN31AppleIntelFramebufferController14hwSetBacklightEj";
-    const uint8_t lightEntry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,0x49,0x89,0xcf};
-    const uint8_t brightnessEntry[]={0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x48,0xff,0x05,0x90,0x44,0x09,0x00};
-    const uint8_t enable[]={0xbe,0x50,0x82,0x0c,0x00,0xba,0x00,0x00,0x00,0x80,0xff,0x90,0x30,0x01,0x00,0x00};
-    const auto lightFn=patcher.solveSymbol(index,light,address,size);
-    const auto brightnessFn=patcher.solveSymbol(index,brightness,address,size);
-    const bool known=size>=0x508c4 && lightFn==address+0x5063e && brightnessFn==address+0x4a56a &&
-     !memcmp(reinterpret_cast<void *>(lightFn),lightEntry,sizeof(lightEntry)) &&
-     !memcmp(reinterpret_cast<void *>(brightnessFn),brightnessEntry,sizeof(brightnessEntry)) &&
-     !memcmp(reinterpret_cast<void *>(address+0x507e9),enable,sizeof(enable));
-    KernelPatcher::RouteRequest routes[] {{light,wrapADLSLightUpEDP,orgADLSLightUpEDP},
-     {brightness,wrapADLSPanelBacklight,orgADLSPanelBacklight}};
-    if(known && patcher.routeMultiple(index,routes,2,address,size)) {
-     uint8_t bridge[]={0x48,0xb8,0,0,0,0,0,0,0,0,0xff,0xd0,0x90,0x90,0x90,0x90};
-     const auto handler=reinterpret_cast<uintptr_t>(wrapADLSPanelPWMEnable);memcpy(bridge+2,&handler,sizeof(handler));
-     patcher.routeBlock(address+0x507e9,bridge,sizeof(bridge));
-     adlsPanelPWMReady=patcher.getError()==KernelPatcher::Error::NoError &&
-      !memcmp(reinterpret_cast<void *>(address+0x507e9),bridge,sizeof(bridge));
-    }
-    IORegistryEntry::getRegistryRoot()->setProperty("ADLSPanelPWMReady",adlsPanelPWMReady);
-    patcher.clearError();
-    // ADLS_PANEL_PWM_INSTALL_END
-   }
-
-			if (tglActive) {
-				// TGL/Xe-LP has no dedicated eDP transcoder. Keep the allocated
-				// pipe (or getTranscoderOffset's pipe argument), including when
-				// an eDP port is present. External DP/HDMI branches are unchanged.
-				// Linux v6.12: XE_D_DISPLAY and intel_ddi_compute_config().
-				// Preflight every site before modifying this exact donor image.
-				struct EDPTranscoderSite {
-					const char *symbol; uint32_t function, offset; uint8_t length, expected[6];
-				};
-				static const EDPTranscoderSite sites[] {
-					// SetupParams must also select a clock for eDP, using DDI+1.
-					{"__ZN31AppleIntelFramebufferController11SetupParamsEP21AppleIntelFramebufferP21AppleIntelDisplayPathP10CRTCParamsPK29IODetailedTimingInformationV2",0x4E758,0x4E7A3,2,{0x74,0x3F}},
-					{"__ZN31AppleIntelFramebufferController10enablePipeEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2",0x48BB6,0x48E38,6,{0x41,0xBC,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController12setColorModeEP21AppleIntelFramebufferP21AppleIntelDisplayPathjjbPK29IODetailedTimingInformationV2",0x491F2,0x493C6,6,{0x41,0xBC,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController19getTranscoderOffsetEP14AppleIntelPortjj",0x49538,0x4956C,5,{0xB8,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController35hwCRTCToIODetailedTimingInformationEP21AppleIntelFramebufferP29IODetailedTimingInformationV2",0x49D46,0x49EAA,5,{0xBB,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController15hwWaitForVBlankEP21AppleIntelFramebufferj",0x4AE1E,0x4AF0E,5,{0xBE,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController28hwWaitForEndOfVerticalActiveEP21AppleIntelFramebufferj",0x4CBEC,0x4CCDE,5,{0xBE,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController14disableDisplayEP21AppleIntelFramebufferP21AppleIntelDisplayPathh",0x4D34C,0x4D705,5,{0xB9,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController12hwDisableVRREP21AppleIntelFramebufferb",0x4DD68,0x4DF95,5,{0xBB,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController12hwDisableVRREP21AppleIntelFramebufferb",0x4DD68,0x4E165,5,{0xBB,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController12hwDisableVRREP21AppleIntelFramebufferb",0x4DD68,0x4E2AF,5,{0xBB,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController12hwDisableVRREP21AppleIntelFramebufferb",0x4DD68,0x4E439,5,{0xBB,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController33isVSCSDPSetForRequiredColorimetryEP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2",0x4F32E,0x4F3B0,5,{0xBE,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController11hwEnableVRREP21AppleIntelFramebufferPK29IODetailedTimingInformationV2",0x4F586,0x4F77F,6,{0x41,0xBC,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController13disableVSCDIPEP21AppleIntelFramebufferP21AppleIntelDisplayPath",0x5248C,0x5252B,5,{0xBB,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController18disableDRMDIPforDPEP21AppleIntelFramebufferP21AppleIntelDisplayPath",0x52576,0x52615,5,{0xBB,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController18disableAVIDIPforDPEP21AppleIntelFramebufferP21AppleIntelDisplayPath",0x5265E,0x526FD,5,{0xBB,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController12enableVSCDIPEP21AppleIntelFramebufferP21AppleIntelDisplayPathhhj",0x5298C,0x52A6D,5,{0xBB,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController25setVSCSDPForPixelEncodingEP21AppleIntelFramebufferP21AppleIntelDisplayPathhhj",0x576C8,0x5776D,5,{0xBE,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController17enableAVIDIPforDPEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2",0x57984,0x57A42,6,{0x41,0xBF,0x0F,0x00,0x00,0x00}},
-					{"__ZN31AppleIntelFramebufferController17enableDRMDIPforDPEP21AppleIntelFramebufferP21AppleIntelDisplayPatht",0x57BDA,0x57CD8,6,{0x41,0xBD,0x0F,0x00,0x00,0x00}},
-				};
-				static const uint8_t noOverride[] {0x90,0x90,0x90,0x90,0x90,0x90};
-				static const uint8_t timingExpected[] {0x48,0x8B,0x0D,0x48,0x47,0x09,0x00,0x48,0x8D,0x41,0x01,0x48,0x89,0x05,0x3D,0x47,0x09,0x00};
-				static const uint8_t timingReplacement[] {0x85,0xC0,0x0F,0x84,0xD3,0xFE,0xFF,0xFF,0x48,0x8B,0x0D,0x40,0x47,0x09,0x00,0x90,0x90,0x90};
-				// N=0 means no usable DP timing. Reuse native zero-output and
-				// lock-release handling, rather than inventing a clock or divisor.
-				static const uint8_t zeroExit[] {0xBE,0xA0,0x00,0x00,0x00,0x4C,0x89,0xFF};
-				bool ready = size > 0x57CDE &&
-					!memcmp(reinterpret_cast<void *>(address+0x49EE9),timingExpected,sizeof(timingExpected)) &&
-					!memcmp(reinterpret_cast<void *>(address+0x49DC4),zeroExit,sizeof(zeroExit));
-				for (const auto &site : sites) {
-					if (!ready) break;
-					ready = patcher.solveSymbol(index,site.symbol,address,size)==address+site.function &&
-						!memcmp(reinterpret_cast<void *>(address+site.offset),site.expected,site.length);
-				}
-				if (ready) {
-					for (const auto &site : sites) {
-						patcher.routeBlock(address+site.offset,noOverride,site.length);
-						ready = patcher.getError()==KernelPatcher::Error::NoError &&
-							!memcmp(reinterpret_cast<void *>(address+site.offset),noOverride,site.length);
-						if (!ready) break;
-					}
-					if (ready) {
-						patcher.routeBlock(address+0x49EE9,timingReplacement,sizeof(timingReplacement));
-						ready = patcher.getError()==KernelPatcher::Error::NoError &&
-							!memcmp(reinterpret_cast<void *>(address+0x49EE9),timingReplacement,sizeof(timingReplacement));
-					}
-				}
-				tglEDPTranscoderReady = ready;
-				IORegistryEntry::getRegistryRoot()->setProperty("TGLEDPTranscoderReady",ready);
-				patcher.clearError();
-			}
 			if (tglActive) {
 
 				if (framebufferPatchFlags.bits.FPFStolenMemorySize) {
@@ -13269,6 +15039,21 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRouteGammaWrites", routed);
 				patcher.clearError();
 			}
+			if (tglPanelDepthReady && !display13FramebufferRequested && orgTGLRegisterRead && orgTGLRegisterWrite &&
+				(adlsDisplaySelected || XELP::displayAdapter(xeProfile.family) == XELP::DisplayAdapter::TGL)) {
+				const char *symbol = "__ZN31AppleIntelFramebufferController16hwRegsNeedUpdateEP21AppleIntelFramebufferP21AppleIntelDisplayPathP10CRTCParamsPK29IODetailedTimingInformationV2PN16AppleIntelScaler12SCALERPARAMSE";
+				const uint8_t call[] = {0xe8,0x9e,0xf3,0xff,0xff,0x84,0xc0,0x74,0x3d};
+				const auto target = patcher.solveSymbol(index, symbol, address, size);
+				const bool known = size >= 0x4fca1 + sizeof(call) && target == address + 0x4f044 &&
+					!memcmp(reinterpret_cast<void *>(address + 0x4fca1), call, sizeof(call));
+				patcher.clearError();
+				KernelPatcher::RouteRequest route(symbol, wrapTGLRetainedMode, orgTGLRetainedMode);
+				if (known && patcher.routeMultiple(index, &route, 1, address, size))
+					tglRetainedModeCaller = address + 0x4fca6;
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLRetainedHook", bool(tglRetainedModeCaller));
+				patcher.clearError();
+			}
+
 			{
 				tglStreamLock = IOSimpleLockAlloc();
 				tglProgramLock = IOSimpleLockAlloc();
@@ -13508,6 +15293,12 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGOptimalLanesRouted", routed);
 				patcher.clearError();
 			}
+            if (orgTGLRegisterRead && orgTGLRegisterWrite && !display13FramebufferRequested &&
+                (adlsDisplaySelected || XELP::displayAdapter(xeProfile.family) == XELP::DisplayAdapter::TGL)) {
+                // Both Xe-D backends use the donor HWDC6 owner, two DBUF slices
+                // and the same CDCLK voltage/gear interface.
+                routeTGLDisplayRetention(patcher,index,address,size);
+            }
 			tglAUXLock = IOSimpleLockAlloc();
 			tglDisplayTraceEnabled=checkKernelArgument("-wex-display-trace");
    tglInitTransitionTrace(tglDisplayTraceEnabled);
@@ -13761,11 +15552,381 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
    tglRecordStartOrder(1,nullptr);
 			return true;
 		}
-		if (currentGraphics->loadIndex == index)
-			return processTGLAccelerator(patcher, index, address, size);
 		return false;
 	}
 	return false;
+}
+
+// Display13 panel operations use its own physical PG bridge. No display owner
+// lock spans a donor call: native AUX/clock callbacks reacquire that lock.
+void XE::processDisplay13Panel(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ if(!adlnOutputWiring.panel || !XELP::PanelPower::nativePPS0(firmwarePorts,xeProfile.family,true))return;
+ if(!tglAUXLock)tglAUXLock=IOSimpleLockAlloc();
+ if(!tglAUXLock)return;
+ processNativePanel(patcher,index,address,size);
+ if(size<0x508c4 || !tglEDPTranscoderReady || !tglPanelDepthReady || !tglPanelTimingReady || !display13PanelPWMReady || !tglSinkFramingReady)return;
+ const char *symbol="__ZN31AppleIntelFramebufferController15hwSetPanelPowerEj";
+ const uint8_t entry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x53,0x48,0x83,0xec,0x28,0x89,0xf3,0x49,0x89,0xff};
+ const uint8_t configCall[]={0x8b,0xb7,0x48,0x0d,0x00,0x00,0xe8,0x30,0xb1,0xff,0xff,0x83,0xfb,0x02};
+ const auto target=patcher.solveSymbol(index,symbol,address,size);patcher.clearError();
+ if(size<=0x48B88 || target!=address+0x48652 ||
+    memcmp(reinterpret_cast<void *>(target),entry,sizeof(entry)) ||
+    memcmp(reinterpret_cast<void *>(address+0x4866b),configCall,sizeof(configCall)))return;
+ if(memcmp(reinterpret_cast<void *>(address+Display13Panel::PeriodSite),Display13Panel::periodBefore,sizeof(Display13Panel::periodBefore)))return;
+ for(const auto &patch:Display13Panel::lightPatches)
+  if(memcmp(reinterpret_cast<void *>(address+patch.offset),patch.before,patch.size))return;
+ for(const auto &patch:Display13Panel::lightPatches) {
+  patcher.routeBlock(address+patch.offset,patch.after,patch.size);
+  const bool ok=patcher.getError()==KernelPatcher::Error::NoError &&
+   !memcmp(reinterpret_cast<void *>(address+patch.offset),patch.after,patch.size);
+  patcher.clearError();if(!ok)return;
+ }
+ uint8_t periodBridge[sizeof(Display13Panel::periodBefore)];memset(periodBridge,0x90,sizeof(periodBridge));
+ periodBridge[0]=0x48;periodBridge[1]=0xB8;
+ const auto periodHandler=reinterpret_cast<uintptr_t>(display13PanelPWMPeriod);memcpy(periodBridge+2,&periodHandler,8);
+ periodBridge[10]=0xFF;periodBridge[11]=0xD0;
+ patcher.routeBlock(address+Display13Panel::PeriodSite,periodBridge,sizeof(periodBridge));
+ const bool periodReady=patcher.getError()==KernelPatcher::Error::NoError &&
+  !memcmp(reinterpret_cast<void *>(address+Display13Panel::PeriodSite),periodBridge,sizeof(periodBridge));
+ patcher.clearError();if(!periodReady)return;
+ if(!display13FBPower.panelLock)display13FBPower.panelLock=IOLockAlloc();
+ if(!display13FBPower.panelLock)return;
+ KernelPatcher::RouteRequest route(symbol,wrapDisplay13PanelPower,orgDisplay13PanelPower);
+ display13PanelPowerReady=patcher.routeMultipleShort(index,&route,1,address,size);
+ patcher.clearError();
+}
+// The caller holds c.lock. Only the retained controller/platform/map can own PPS0.
+bool XE::display13PanelTarget(void *controller) {
+ auto s=callbackXE;auto &c=display13FBPower;
+ return controller && controller==c.controller && controller==s->adlnTopologyController &&
+  s->display13FramebufferRequested && s->adlnOutputWiring.panel && s->display13PanelPowerReady &&
+  XELP::PanelPower::nativePPS0(s->firmwarePorts,s->xeProfile.family,true) &&
+  // PCH PPS/PWM use the reference clock, not CDCLK. The native LightUpEDP
+  // calls panel power before setting CDCLK; require PG1 below, not a live pipe clock.
+  adlnWriterMappingBound() && !c.clockFaulted && !c.panelFaulted &&
+  !c.bridge.state.faulted && !c.bridge.state.suspended &&
+  Display13FBMemory::field<void *>(controller,0xD40)==s->adlnPlatform &&
+  Display13FBMemory::field<void *>(controller,0xC8)==c.power &&
+  Display13FBMemory::field<void *>(controller,0xC40)==c.access &&
+  !Display13FBMemory::field<uint8_t>(controller,0x918) && !Display13FBMemory::field<void *>(controller,0xD0) &&
+  Display13Power::objectAssociations(c.power,0x80,controller,0x1C20);
+}
+bool XE::display13PanelHealthy() {
+ auto &c=display13FBPower;if(!c.lock)return false;IOLockLock(c.lock);
+ const bool ok=!c.panelFaulted && !c.clockFaulted;IOLockUnlock(c.lock);return ok;
+}
+bool XE::display13PanelPowerReference(bool acquire) {
+ auto &c=display13FBPower;Display13FBPanelIO io{c.map};
+ const auto r=acquire?c.bridge.getPG(io,1):c.bridge.putPG(io,1);
+ const bool ok=r.status==Display13Power::Status::Complete &&
+  Display13Power::publishObject(c.bridge,c.power,0x80,c.controller,0x1C20);
+ if(!ok)c.panelFaulted=true;return ok;
+}
+bool XE::display13PanelCapture(void *controller) {
+ auto &c=display13FBPower;if(!c.lock)return false;IOLockLock(c.lock);
+ Display13FBPanelIO io{c.map};bool ok=false;
+ if(display13PanelTarget(controller) && display13PanelPowerReference(true)) {
+  ok=c.panel.capture(io,callbackXE->firmwarePorts.panel);
+  if(ok)*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE60)=c.panel.aux?65535:c.panel.pwm.period;
+  ok=display13PanelPowerReference(false) && ok;
+ }
+ IOLockUnlock(c.lock);return ok;
+}
+void XE::display13PanelTiming(void *controller,bool apply) {
+ if(!display13PanelCapture(controller) || !apply)return;
+ auto &c=display13FBPower;IOLockLock(c.lock);
+ if(display13PanelTarget(controller)) {
+  const auto plan=XELP::PanelPower::select(callbackXE->firmwarePorts.panel,
+   static_cast<uint32_t *>(static_cast<void *>(static_cast<uint8_t *>(controller)+0x1548)),c.panel.bios[0],c.panel.bios[1],c.panel.bios[2]);
+  if(plan.valid)memcpy(static_cast<uint8_t *>(controller)+0x1548,plan.fields,sizeof(plan.fields));
+  else c.panelFaulted=true;
+ }
+ IOLockUnlock(c.lock);
+}
+// Caller holds panelLock, never c.lock over native AUX. Each operation takes
+// a fresh bound port and retains it only for this synchronous transaction.
+// Native read/writeAUX own their recursive AUX lock and nested power refs.
+bool XE::display13PanelAUX(void *controller,uint32_t brightness,unsigned action) {
+ auto s=callbackXE;auto &c=display13FBPower;if(brightness>65535 || action>2)return false;
+ IOLockLock(c.lock);Display13FBPanelIO io{c.map};
+ const auto ddi=s->firmwarePorts.panel.ddi;
+ auto port=display13PanelTarget(controller) && s->tglPortByDDI ?
+  reinterpret_cast<OSObject *(*)(uint32_t)>(s->tglPortByDDI)(ddi):nullptr;
+ const auto config=port && display13AUXReady(port,false)?Display13FBMemory::field<uint32_t *>(port,0x548):nullptr;
+ const bool bound=port && ddi<2 && config && config[0]==ddi && !config[2] &&
+  (s->adlnOutputWiring.panel&(1U<<ddi)) && display13AUXReady(port,false);
+ bool pg=false,aux=false;
+ if(bound) {
+  port->retain();pg=display13PanelPowerReference(true);
+  if(pg)aux=c.bridge.getAUX(io,ddi).status==Display13Power::Status::Complete;
+ }
+ const bool powered=io.read(0xC7200)!=UINT32_MAX && (io.read(0xC7200)&0x80000000U);
+ IOLockUnlock(c.lock);
+ struct AUX {
+  void *port;
+  bool read(uint32_t r,void *p,uint32_t n){return XE::wrapDisplay13ReadAUX(port,r,p,n)==0;}
+  bool write(uint32_t r,void *p,uint32_t n){return XE::wrapDisplay13WriteAUX(port,r,p,n)==0;}
+ } transport{port};
+ EDPAuxBacklight::Caps caps;
+ bool ok=aux && powered && EDPAuxBacklight::probe(transport,caps);
+ // Enable over AUX is independent of brightness. The native LightUpEDP
+ // asserts EDP_BLC_ENABLE (PPS +4 bit2) before this callback; PPS off clears
+ // it. That is the pin-enable backend when AUX enable is absent.
+ ok=ok && (caps.set || c.panel.pwm.valid());
+ if(ok)ok=EDPAuxBacklight::apply(transport,caps,static_cast<EDPAuxBacklight::Action>(action),brightness);
+ IOLockLock(c.lock);
+ ok=ok && display13PanelTarget(controller) && display13AUXReady(port,false);
+ if(ok && !caps.set) {
+  uint32_t duty=0;ok=c.panel.pwm.duty(brightness,duty);
+  if(ok && action!=2){io.write(0xC8258,duty);ok=io.read(0xC8258)==duty;}
+  if(ok && action!=0) {
+   const auto value=action==1?0x80000000U|c.panel.pwm.polarity:0;
+   io.write(0xC8250,value);ok=io.read(0xC8250)==value;
+  }
+ }
+ if(ok && action!=2)c.panel.brightness=brightness;
+ if(aux)ok=(c.bridge.putAUX(io,ddi).status==Display13Power::Status::Complete) && ok;
+ if(pg)ok=display13PanelPowerReference(false) && ok;
+ IOLockUnlock(c.lock);if(bound)port->release();return ok;
+}
+uint32_t XE::display13PanelBrightness(void *controller,uint32_t brightness) {
+ if(!display13PanelCapture(controller))return kIOReturnNotReady;
+ auto &c=display13FBPower;
+ if(c.panel.aux) {
+  IOLockLock(c.panelLock);const bool ok=display13PanelAUX(controller,brightness,0);
+  if(ok)*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE58)=brightness;
+  IOLockUnlock(c.panelLock);return ok?0:kIOReturnNotReady;
+ }
+ IOLockLock(c.lock);Display13FBPanelIO io{c.map};bool ok=false;uint32_t duty=0;
+ if(display13PanelTarget(controller) && c.panel.pwm.duty(brightness,duty) &&
+    display13PanelPowerReference(true)) {
+  io.write(0xC8258,duty);ok=io.read(0xC8258)==duty;
+  if(ok)*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE58)=brightness;
+  ok=display13PanelPowerReference(false) && ok;
+ }
+ IOLockUnlock(c.lock);return ok?0:kIOReturnNotReady;
+}
+// Replace the native period write too: an AUX-only panel has no PWM period.
+void XE::display13PanelPWMPeriod(void *access) {
+ auto &c=display13FBPower;if(!c.lock)return;IOLockLock(c.lock);Display13FBPanelIO io{c.map};
+ if(access==c.access && display13PanelTarget(c.controller)) {
+  if(c.panel.pwm.valid() && display13PanelPowerReference(true)) {
+   io.write(0xC8254,c.panel.pwm.period);const bool ok=io.read(0xC8254)==c.panel.pwm.period;
+   if(!display13PanelPowerReference(false) || !ok)c.panelFaulted=true;
+  } else if(!c.panel.aux)c.panelFaulted=true;
+ }
+ IOLockUnlock(c.lock);
+}
+void XE::display13PanelPWMEnable(void *access) {
+ auto &c=display13FBPower;if(!c.lock)return;
+ if(c.panel.aux) {
+  IOLockLock(c.panelLock);
+  const bool ok=access==c.access && display13PanelAUX(c.controller,c.panel.brightness,1);
+  if(!ok){IOLockLock(c.lock);c.panelFaulted=true;IOLockUnlock(c.lock);}
+  IOLockUnlock(c.panelLock);return;
+ }
+ IOLockLock(c.lock);Display13FBPanelIO io{c.map};
+ if(access==c.access && display13PanelTarget(c.controller) && c.panel.pwm.valid() &&
+    display13PanelPowerReference(true)) {
+  const auto value=0x80000000U|c.panel.pwm.polarity;
+  io.write(0xC8250,value);const bool ok=io.read(0xC8250)==value;
+  if(!display13PanelPowerReference(false) || !ok)c.panelFaulted=true;
+ }
+ IOLockUnlock(c.lock);
+}
+uint32_t XE::wrapDisplay13PanelPower(void *controller,uint32_t state) {
+ auto s=callbackXE;auto &c=display13FBPower;
+ if(!s->adlnOutputWiring.panel)return FunctionCast(wrapDisplay13PanelPower,s->orgDisplay13PanelPower)(controller,state);
+ if(!c.panelLock || !c.lock || !display13PanelCapture(controller))return kIOReturnNotReady;
+ IOLockLock(c.panelLock);
+ // Disable AUX brightness while the panel still answers AUX, before PPS off.
+ // Repeated off after a successful power-down needs no sink transaction.
+ if(c.panel.aux && state!=2) {
+  IOLockLock(c.lock);Display13FBPanelIO check{c.map};const auto status=check.read(0xC7200);IOLockUnlock(c.lock);
+  if(status==UINT32_MAX || ((status&0x80000000U) && !display13PanelAUX(controller,c.panel.brightness,2))) {
+   IOLockUnlock(c.panelLock);return kIOReturnNotReady;
+  }
+ }
+ IOLockLock(c.lock);Display13FBPanelIO io{c.map};Display13Panel::OnGate gate;
+ const bool owned=display13PanelTarget(controller) && display13PanelPowerReference(true);
+ const bool ready=owned && (state!=2 || gate.begin(io));
+ IOLockUnlock(c.lock);
+ const auto result=ready?FunctionCast(wrapDisplay13PanelPower,s->orgDisplay13PanelPower)(controller,state):uint32_t(kIOReturnNotReady);
+ IOLockLock(c.lock);
+ // Always restore the workaround before releasing our PG, also after failed on.
+ const bool restored=!owned || gate.finish(io);
+ bool ok=ready && restored;
+ if(owned) {
+  const auto status=io.read(0xC7200);
+  ok=ok && status!=UINT32_MAX && (state==2 ? (status&0x80000000U)!=0 : !(status&0x80000000U));
+  ok=display13PanelPowerReference(false) && ok;
+ }
+ if(!ok)c.panelFaulted=true;
+ IOLockUnlock(c.lock);IOLockUnlock(c.panelLock);
+ return ok?result:uint32_t(kIOReturnNotReady);
+}
+
+// Shared exact-donor panel corrections; physical adapters own admission.
+void XE::processNativePanel(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+			{
+				// getDPCDInfo stores MAX_LANE_COUNT bit7 at port+0x10,
+				// but setupPort defaults enhanced framing to !MST.
+				static const uint8_t capability[] {
+					0x41,0xc6,0x47,0x10,0x00,0x41,0x38,0x57,0x0e,0x75,0x0e,
+					0x48,0xff,0x05,0xb6,0x89,0x0b,0x00,0x41,0x80,0x7f,0x0d,0x00,
+					0x74,0x0e,0x48,0xff,0x05,0xa0,0x89,0x0b,0x00,0xc0,0xe8,0x07,0x41,0x88,0x47,0x10};
+				static const uint8_t selection[] {
+					0x0f,0xb6,0x43,0x1e,0x48,0x01,0x05,0x66,0xad,0x0b,0x00,
+					0x34,0x01,0x88,0x83,0x1a,0x01,0x00,0x00};
+				// The same port field is sent to DPCD EDP_CONFIGURATION_SET.
+				static const uint8_t alternateSR[] {
+					0x41,0x0f,0xb6,0x85,0x18,0x01,0x00,0x00,
+					0x48,0x01,0x05,0x8e,0xa8,0x0b,0x00,0x48,0x8d,0x55,0xca,
+					0x88,0x02,0x4c,0x89,0xef,0xbe,0x0a,0x01,0x00,0x00,
+					0xb9,0x01,0x00,0x00,0x00,0xe8,0x16,0x12,0x00,0x00};
+				const auto info = patcher.solveSymbol<mach_vm_address_t>(index,
+					"__ZN14AppleIntelPort11getDPCDInfoEv", address, size);
+				const auto setup = patcher.solveSymbol<mach_vm_address_t>(index,
+					"__ZN14AppleIntelPort9setupPortEv", address, size);
+				tglSinkFramingReady = size >= 0x1E34F && info == address + 0x1DE0E &&
+					setup == address + 0x1B588 &&
+					!memcmp(reinterpret_cast<void *>(address + 0x1E328), capability, sizeof(capability)) &&
+					!memcmp(reinterpret_cast<void *>(address + 0x1B607), selection, sizeof(selection)) &&
+					!memcmp(reinterpret_cast<void *>(address + 0x1BC73), alternateSR, sizeof(alternateSR));
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLSinkFramingReady", tglSinkFramingReady);
+				patcher.clearError();
+			}
+
+			if (tglActive) {
+				// The donor copies a complete timing before this callback, then maps
+				// its depth and computes lanes/M/N/dither. Clamp that copy, never an
+				// already-running plane or the framebuffer's pixel format.
+				const char *symbol="__ZN31AppleIntelFramebufferController21configureModeSetHooksEP21AppleIntelFramebufferP29IODetailedTimingInformationV2";
+				const uint8_t entry[]={0x55,0x48,0x89,0xE5,0x41,0x56,0x53,0x49,0x89,0xD6,0x48,0x89,0xF3,0x48,0xFF,0x05,0xA2,0xF7,0x08,0x00};
+				const uint8_t call[]={0x4C,0x89,0xF6,0x48,0x89,0xDA,0xE8,0x24,0x07,0x00,0x00};
+				const auto target=patcher.solveSymbol(index,symbol,address,size);
+				const bool known=size>0x50420 && target==address+0x50142 &&
+					!memcmp(reinterpret_cast<void *>(target),entry,sizeof(entry)) &&
+					!memcmp(reinterpret_cast<void *>(address+0x4FA13),call,sizeof(call));
+				KernelPatcher::RouteRequest route(symbol,wrapTGLModeTiming,orgTGLModeTiming);
+				tglPanelDepthReady=known && patcher.routeMultiple(index,&route,1,address,size);
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLPanelDepthReady",tglPanelDepthReady);
+				patcher.clearError();
+			}
+
+
+   if(tglActive) {
+    // PANEL_TIMING_INSTALL: exact property writer and its native consumer.
+    const char *symbol="__ZN31AppleIntelFramebufferController26hwGetPanelTimingPropertiesEv";
+    const uint8_t entry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x53,0x50,0x48,0x89,0xfb,0x48,0xff,0x05,0x08,0x60,0x09,0x00};
+    const uint8_t call[]={0xe8,0xb5,0x4c,0x00,0x00,0x8b,0x93,0x48,0x15,0x00,0x00};
+    const auto target=patcher.solveSymbol(index,symbol,address,size);
+    const auto config=patcher.solveSymbol(index,"__ZN31AppleIntelFramebufferController21hwSetPanelPowerConfigEj",address,size);
+    const bool known=size>=0x48651 && target==address+0x4848c && config==address+0x437a6 &&
+     !memcmp(reinterpret_cast<void *>(target),entry,sizeof(entry)) &&
+     !memcmp(reinterpret_cast<void *>(address+0x437d2),call,sizeof(call));
+    KernelPatcher::RouteRequest routes[] {
+     {symbol,wrapTGLPanelTiming,orgTGLPanelTiming},
+     {"__ZN31AppleIntelFramebufferController21hwSetPanelPowerConfigEj",wrapTGLPanelConfig,orgTGLPanelConfig}
+    };
+    tglPanelTimingReady=known && patcher.routeMultiple(index,routes,2,address,size);
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXPanelTimingReady",tglPanelTimingReady);
+    patcher.clearError();
+    // PANEL_TIMING_INSTALL_END
+   }
+
+   if(adlsDisplaySelected || (display13FramebufferRequested && adlnOutputWiring.panel)) {
+    // ADLS_PANEL_PWM_INSTALL: preflight the native lifecycle and PWM enable site.
+    const char *light="__ZN31AppleIntelFramebufferController10LightUpEDPEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2";
+    const char *brightness="__ZN31AppleIntelFramebufferController14hwSetBacklightEj";
+    const uint8_t lightEntry[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50,0x49,0x89,0xcf};
+    const uint8_t brightnessEntry[]={0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x48,0xff,0x05,0x90,0x44,0x09,0x00};
+    const uint8_t enable[]={0xbe,0x50,0x82,0x0c,0x00,0xba,0x00,0x00,0x00,0x80,0xff,0x90,0x30,0x01,0x00,0x00};
+    const auto lightFn=patcher.solveSymbol(index,light,address,size);
+    const auto brightnessFn=patcher.solveSymbol(index,brightness,address,size);
+    const bool known=size>=0x508c4 && lightFn==address+0x5063e && brightnessFn==address+0x4a56a &&
+     !memcmp(reinterpret_cast<void *>(lightFn),lightEntry,sizeof(lightEntry)) &&
+     !memcmp(reinterpret_cast<void *>(brightnessFn),brightnessEntry,sizeof(brightnessEntry)) &&
+     !memcmp(reinterpret_cast<void *>(address+0x507e9),enable,sizeof(enable));
+    KernelPatcher::RouteRequest routes[] {{light,wrapADLSLightUpEDP,orgADLSLightUpEDP},
+     {brightness,wrapADLSPanelBacklight,orgADLSPanelBacklight}};
+    if(known && patcher.routeMultiple(index,routes,2,address,size)) {
+     uint8_t bridge[]={0x48,0xb8,0,0,0,0,0,0,0,0,0xff,0xd0,0x90,0x90,0x90,0x90};
+     const auto handler=reinterpret_cast<uintptr_t>(wrapADLSPanelPWMEnable);memcpy(bridge+2,&handler,sizeof(handler));
+     patcher.routeBlock(address+0x507e9,bridge,sizeof(bridge));
+     adlsPanelPWMReady=patcher.getError()==KernelPatcher::Error::NoError &&
+      !memcmp(reinterpret_cast<void *>(address+0x507e9),bridge,sizeof(bridge));
+    }
+    if(display13FramebufferRequested){display13PanelPWMReady=adlsPanelPWMReady;adlsPanelPWMReady=false;}
+    IORegistryEntry::getRegistryRoot()->setProperty("ADLSPanelPWMReady",adlsPanelPWMReady);
+    patcher.clearError();
+    // ADLS_PANEL_PWM_INSTALL_END
+   }
+
+			if (tglActive) {
+				// TGL/Xe-LP has no dedicated eDP transcoder. Keep the allocated
+				// pipe (or getTranscoderOffset's pipe argument), including when
+				// an eDP port is present. External DP/HDMI branches are unchanged.
+				// Linux v6.12: XE_D_DISPLAY and intel_ddi_compute_config().
+				// Preflight every site before modifying this exact donor image.
+				struct EDPTranscoderSite {
+					const char *symbol; uint32_t function, offset; uint8_t length, expected[6];
+				};
+				static const EDPTranscoderSite sites[] {
+					// SetupParams must also select a clock for eDP, using DDI+1.
+					{"__ZN31AppleIntelFramebufferController11SetupParamsEP21AppleIntelFramebufferP21AppleIntelDisplayPathP10CRTCParamsPK29IODetailedTimingInformationV2",0x4E758,0x4E7A3,2,{0x74,0x3F}},
+					{"__ZN31AppleIntelFramebufferController10enablePipeEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2",0x48BB6,0x48E38,6,{0x41,0xBC,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController12setColorModeEP21AppleIntelFramebufferP21AppleIntelDisplayPathjjbPK29IODetailedTimingInformationV2",0x491F2,0x493C6,6,{0x41,0xBC,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController19getTranscoderOffsetEP14AppleIntelPortjj",0x49538,0x4956C,5,{0xB8,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController35hwCRTCToIODetailedTimingInformationEP21AppleIntelFramebufferP29IODetailedTimingInformationV2",0x49D46,0x49EAA,5,{0xBB,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController15hwWaitForVBlankEP21AppleIntelFramebufferj",0x4AE1E,0x4AF0E,5,{0xBE,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController28hwWaitForEndOfVerticalActiveEP21AppleIntelFramebufferj",0x4CBEC,0x4CCDE,5,{0xBE,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController14disableDisplayEP21AppleIntelFramebufferP21AppleIntelDisplayPathh",0x4D34C,0x4D705,5,{0xB9,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController12hwDisableVRREP21AppleIntelFramebufferb",0x4DD68,0x4DF95,5,{0xBB,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController12hwDisableVRREP21AppleIntelFramebufferb",0x4DD68,0x4E165,5,{0xBB,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController12hwDisableVRREP21AppleIntelFramebufferb",0x4DD68,0x4E2AF,5,{0xBB,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController12hwDisableVRREP21AppleIntelFramebufferb",0x4DD68,0x4E439,5,{0xBB,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController33isVSCSDPSetForRequiredColorimetryEP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2",0x4F32E,0x4F3B0,5,{0xBE,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController11hwEnableVRREP21AppleIntelFramebufferPK29IODetailedTimingInformationV2",0x4F586,0x4F77F,6,{0x41,0xBC,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController13disableVSCDIPEP21AppleIntelFramebufferP21AppleIntelDisplayPath",0x5248C,0x5252B,5,{0xBB,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController18disableDRMDIPforDPEP21AppleIntelFramebufferP21AppleIntelDisplayPath",0x52576,0x52615,5,{0xBB,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController18disableAVIDIPforDPEP21AppleIntelFramebufferP21AppleIntelDisplayPath",0x5265E,0x526FD,5,{0xBB,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController12enableVSCDIPEP21AppleIntelFramebufferP21AppleIntelDisplayPathhhj",0x5298C,0x52A6D,5,{0xBB,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController25setVSCSDPForPixelEncodingEP21AppleIntelFramebufferP21AppleIntelDisplayPathhhj",0x576C8,0x5776D,5,{0xBE,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController17enableAVIDIPforDPEP21AppleIntelFramebufferP21AppleIntelDisplayPathPK29IODetailedTimingInformationV2",0x57984,0x57A42,6,{0x41,0xBF,0x0F,0x00,0x00,0x00}},
+					{"__ZN31AppleIntelFramebufferController17enableDRMDIPforDPEP21AppleIntelFramebufferP21AppleIntelDisplayPatht",0x57BDA,0x57CD8,6,{0x41,0xBD,0x0F,0x00,0x00,0x00}},
+				};
+				static const uint8_t noOverride[] {0x90,0x90,0x90,0x90,0x90,0x90};
+				static const uint8_t timingExpected[] {0x48,0x8B,0x0D,0x48,0x47,0x09,0x00,0x48,0x8D,0x41,0x01,0x48,0x89,0x05,0x3D,0x47,0x09,0x00};
+				static const uint8_t timingReplacement[] {0x85,0xC0,0x0F,0x84,0xD3,0xFE,0xFF,0xFF,0x48,0x8B,0x0D,0x40,0x47,0x09,0x00,0x90,0x90,0x90};
+				// N=0 means no usable DP timing. Reuse native zero-output and
+				// lock-release handling, rather than inventing a clock or divisor.
+				static const uint8_t zeroExit[] {0xBE,0xA0,0x00,0x00,0x00,0x4C,0x89,0xFF};
+				bool ready = size > 0x57CDE &&
+					!memcmp(reinterpret_cast<void *>(address+0x49EE9),timingExpected,sizeof(timingExpected)) &&
+					!memcmp(reinterpret_cast<void *>(address+0x49DC4),zeroExit,sizeof(zeroExit));
+				for (const auto &site : sites) {
+					if (!ready) break;
+					ready = patcher.solveSymbol(index,site.symbol,address,size)==address+site.function &&
+						!memcmp(reinterpret_cast<void *>(address+site.offset),site.expected,site.length);
+				}
+				if (ready) {
+					for (const auto &site : sites) {
+						patcher.routeBlock(address+site.offset,noOverride,site.length);
+						ready = patcher.getError()==KernelPatcher::Error::NoError &&
+							!memcmp(reinterpret_cast<void *>(address+site.offset),noOverride,site.length);
+						if (!ready) break;
+					}
+					if (ready) {
+						patcher.routeBlock(address+0x49EE9,timingReplacement,sizeof(timingReplacement));
+						ready = patcher.getError()==KernelPatcher::Error::NoError &&
+							!memcmp(reinterpret_cast<void *>(address+0x49EE9),timingReplacement,sizeof(timingReplacement));
+					}
+				}
+				tglEDPTranscoderReady = ready;
+				IORegistryEntry::getRegistryRoot()->setProperty("TGLEDPTranscoderReady",ready);
+				patcher.clearError();
+			}
 }
 
 // Retain hwSetPanelPowerConfig's caller-serialization contract. The wrapper
@@ -13774,9 +15935,11 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 // branch can overwrite BIOS delays; reset on each native controller start.
 void XE::tglApplyPanelTiming(void *controller,bool apply) {
  auto s=callbackXE;
+ if(s->display13FramebufferRequested){display13PanelTiming(controller,apply);return;}
  auto c=static_cast<uint8_t *>(controller);
  const auto &v=s->firmwarePorts;
  if(!c || c!=s->tglObservationController || !s->tglActive || !s->tglPanelTimingReady ||
+    (XELP::displayAdapter(s->xeProfile.family)!=XELP::DisplayAdapter::TGL && !s->adlsDisplaySelected) ||
     !XELP::PanelPower::nativePPS0(v,s->xeProfile.family) || !s->tglTCNativeFunctions.complete() ||
     *s->tglTCNativeFunctions.controllerSlot!=controller || !s->orgTGLRegisterRead ||
     c[0x918] || *reinterpret_cast<void **>(c+0xD0) ||
@@ -13832,8 +15995,10 @@ bool XE::adlsPanelPWMTarget(void *controller,void *&access,void *&power) {
     !XELP::PanelPower::nativePPS0(s->firmwarePorts,s->xeProfile.family) || c[0x918] ||
     *reinterpret_cast<void **>(c+0xD0) || *reinterpret_cast<void **>(c+0xD40)!=s->tglPlatformCopy ||
     !s->orgTGLRegisterRead || !s->orgTGLRegisterWrite)return false;
+ // Native resetSoftwareState starts at mode0. The bound panel record and
+ // access owner already identify PPS/PWM before LightUpEDP sets mode1.
  auto port=static_cast<uint8_t *>(s->tglTCNativeFunctions.portByDDI(0));
- if(!port || port[0x117] || *reinterpret_cast<uint32_t *>(port+0x550)!=1 || !s->adlsWiring.boundPanel(s->tglPlatformCopy,*reinterpret_cast<uint32_t **>(port+0x548)))return false;
+ if(!port || port[0x117] || *reinterpret_cast<uint32_t *>(port+0x550)>1 || !s->adlsWiring.boundPanel(s->tglPlatformCopy,*reinterpret_cast<uint32_t **>(port+0x548)))return false;
  auto a=*reinterpret_cast<uint8_t **>(c+0xC40);auto p=*reinterpret_cast<uint8_t **>(c+0xC8);
  if(!a || !p || *reinterpret_cast<void **>(p+0x10)!=controller || p[0x18] ||
     *reinterpret_cast<void **>(p+0x78)!=a || *reinterpret_cast<void **>(port+0x578)!=a ||
@@ -13856,14 +16021,18 @@ bool XE::adlsCapturePanelPWM(void *controller) {
 }
 uint32_t XE::wrapADLSLightUpEDP(void *controller,void *fb,void *path,const void *timing) {
  auto s=callbackXE;
+ if(s->display13FramebufferRequested && s->adlnOutputWiring.panel && !display13PanelCapture(controller))return kIOReturnNotReady;
  if(s->adlsDisplaySelected && s->adlsWiring.panel) {
   if(!adlsCapturePanelPWM(controller))return kIOReturnNotReady;
   *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(controller)+0xE60)=s->adlsPanelPWM.period;
  }
- return FunctionCast(wrapADLSLightUpEDP,s->orgADLSLightUpEDP)(controller,fb,path,timing);
+ const auto result=FunctionCast(wrapADLSLightUpEDP,s->orgADLSLightUpEDP)(controller,fb,path,timing);
+ if(s->display13FramebufferRequested && !display13PanelHealthy())return kIOReturnNotReady;
+ return result;
 }
 uint32_t XE::wrapADLSPanelBacklight(void *controller,uint32_t brightness) {
  auto s=callbackXE;
+ if(s->display13FramebufferRequested && s->adlnOutputWiring.panel)return display13PanelBrightness(controller,brightness);
  if(!s->adlsDisplaySelected || !s->adlsWiring.panel)
   return FunctionCast(wrapADLSPanelBacklight,s->orgADLSPanelBacklight)(controller,brightness);
  void *access,*power;uint32_t duty;
@@ -13880,7 +16049,8 @@ uint32_t XE::wrapADLSPanelBacklight(void *controller,uint32_t brightness) {
  f.putPG(power,1);return ready?0:kIOReturnNotReady;
 }
 void XE::wrapADLSPanelPWMEnable(void *access) {
- auto s=callbackXE;uint32_t value=0x80000000;
+ auto s=callbackXE;
+ if(s->display13FramebufferRequested){display13PanelPWMEnable(access);return;}uint32_t value=0x80000000;
  if(s->adlsDisplaySelected && s->adlsWiring.panel) {
   void *expected,*power;
   if(!s->adlsPanelPWM.valid() || !adlsPanelPWMTarget(s->tglObservationController,expected,power) || access!=expected)return;
@@ -14080,21 +16250,59 @@ XELP::DisplayContract::Mask XE::display13Available() const {
  if(display13FBBootHandoffHookReady)a|=C::Handoff13;
  if(display13FBIRQReady)a|=C::IRQ13;
  if(display13FBWatermarkLayoutReady)a|=C::WMLayout13;
- if(display13FBOutputHooksReady)a|=C::Output13;
+ if(display13FBOutputHooksReady && !display13SharedModePatchFaulted)a|=C::Output13;
  if(display13FBTopologyHooksReady)a|=C::Topology13;
  if(display13FBSSTHooksReady)a|=C::SST13;
  if(display13FBAUXHooksReady)a|=C::AUX13;
- if(display13DPProbeReady)a|=C::DPProbe13;
- // Fixed TC DP supports cold training and an explicitly validated SST GOP.
- // Boot source, memory, Mode/AUX and native path adoption are all required.
- if(display13FBDPHooksReady && display13TCDPProbeReady)a|=C::DPBoot13;
- // Combo-only fixed DP (-wex-adlp-edp): the Combo boot AUX hold/adopt path
- // replaces Mode, so the provider's Combo DP capability is the probe proof.
- if(display13ComboDPReady && display13DPProbeReady && !(adlnOutputWiring.dp&0x78))a|=C::DPBoot13;
+ if(display13FBTCHooksReady)a|=C::TCNative;
+ if(display13TCProbeReady)a|=C::Mode;
+ if(display13TCDPProbeReady)a|=C::FixedDPProbe13;
+ if(display13DPAltProbeReady)a|=C::HPD;
+ // DP-alt discovery is available, but the existing TC GOP adoption requires
+ // the fixed (mode 4) ownership witness.
  if(display13TrainingReady)a|=C::Training12;
  if(display13FramingReady)a|=C::Framing;
  if(!display13ClockOrderReady)a&=~C::ClockOrder;
+ if(display13PanelPowerReady && display13PanelProbeReady && tglPanelPowerPropertyReady)a|=C::PanelPower;
+ if(tglEDPTranscoderReady)a|=C::PanelTranscoder;
+ if(tglPanelDepthReady)a|=C::PanelDepth;
+ if(tglPanelTimingReady)a|=C::PanelTiming;
+ if(display13PanelPWMReady)a|=C::PanelPWM;
  return a;
+}
+
+bool XE::display13PortReady(unsigned ddi,bool boot) const {
+ using C=XELP::DisplayContract;
+ using Port=C::Port13;
+ using Transport=Display13OutputWiring::Transport;
+ Port port;
+ switch(adlnOutputWiring.transport(ddi)) {
+  case Transport::None: return false;
+  case Transport::DSI: port=Port::DSI;break;
+  case Transport::EDP: port=Port::Panel;break;
+  case Transport::TMDS: port=ddi>=3 ? Port::TCTMDS : Port::TMDS;break;
+  case Transport::DP:
+   if(ddi==0 && display13PanelDP) {
+    // -wex-adlp-edp: Combo A fixed DP panel uses the Combo boot AUX/training
+    // path and Combo DP probe capability, independently of TC DP-Alt support.
+    const auto available=display13Available();
+    const C contract{C::DP13,available};
+    const bool ready=display13ComboDPReady && display13DPProbeReady && contract.ready();
+    if(boot || !ready) {
+     uint64_t record[]={1,ddi,boot,contract.required,contract.available,contract.missing()};
+     IORegistryEntry::getRegistryRoot()->setProperty(boot ? "WEXDisplay13BootPortContract" : "WEXDisplay13WaitingPortContract",record,sizeof(record));
+    }
+    return ready;
+   }
+   if(ddi<3)return false; // Display13 external Combo DP is not admitted.
+   port=(adlnOutputWiring.typeC&(1U<<ddi)) ? Port::DPAlt : Port::FixedDP;break;
+ }
+ const auto contract=C::display13Port(display13Available(),port,boot);
+ if(boot || !contract.ready()) {
+  uint64_t record[]={1,ddi,boot,contract.required,contract.available,contract.missing()};
+  IORegistryEntry::getRegistryRoot()->setProperty(boot ? "WEXDisplay13BootPortContract" : "WEXDisplay13WaitingPortContract",record,sizeof(record));
+ }
+ return contract.ready();
 }
 
 // Run once before native start creates any path, IRQ or power owner.
@@ -14266,7 +16474,8 @@ uint32_t XE::wrapTGLLaneMask(void *port) {
 }
 
 bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
- if((callbackXE->display12SmallGTDetected && !callbackXE->display12SmallGTReady) ||
+ if((callbackXE->tglGT2Detected && !callbackXE->tglGT2Ready) ||
+    (callbackXE->display12SmallGTDetected && !callbackXE->display12SmallGTReady) ||
     (callbackXE->adlsDisplaySelected && (!callbackXE->adlsDisplayHooksReady ||
      __atomic_load_n(&callbackXE->adlsBootConsumersFailed,__ATOMIC_ACQUIRE))))return false;
  if (callbackXE->adlnDetected && adlnNativeRCSProfileRequested && !adlnNativeRCSProfileReady) {
@@ -14366,7 +16575,7 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
 
 	auto pci = OSDynamicCast(IOPCIDevice, provider);
 	auto bar = pci ? pci->getDeviceMemoryWithRegister(0x10) : nullptr;
-	callbackXE->tglAcceleratorOwner = that;
+	__atomic_store_n(&callbackXE->tglAcceleratorOwner,that,__ATOMIC_RELEASE);
 	callbackXE->tglAcceleratorBARSize = bar ? bar->getLength() : 0;
 	if (checkKernelArgument("-disablegfxfirmware")) {
   tglHost.startingOwner=that;
@@ -14652,6 +16861,8 @@ void XE::wrapTGLAcceleratorStop(IOService *that,IOService *provider) {
  // Stop collecting before native teardown; the serializer only copies storage.
  // Never clear/reuse records while a pending hook can still finish its pair.
  if (tglHost.owner==that) tglHost.owner=nullptr;
+ if (__atomic_load_n(&callbackXE->tglAcceleratorOwner,__ATOMIC_ACQUIRE)==that)
+  __atomic_store_n(&callbackXE->tglAcceleratorOwner,static_cast<void *>(nullptr),__ATOMIC_RELEASE);
  FunctionCast(wrapTGLAcceleratorStop,callbackXE->orgTGLAcceleratorStop)(that,provider);
  if (__atomic_load_n(&adlnSharedOwner,__ATOMIC_ACQUIRE)==that) {
   __atomic_store_n(&adlnSharedRegistered,false,__ATOMIC_RELEASE);
@@ -14678,7 +16889,8 @@ void XE::tglObserveAccelerator(IOService *that, uint32_t stage, bool done, uint6
 }
 
 IOService *XE::wrapTGLAcceleratorProbe(IOService *that, IOService *provider, SInt32 *score) {
- if((callbackXE->display12SmallGTDetected && !callbackXE->display12SmallGTReady) ||
+ if((callbackXE->tglGT2Detected && !callbackXE->tglGT2Ready) ||
+    (callbackXE->display12SmallGTDetected && !callbackXE->display12SmallGTReady) ||
     (callbackXE->adlsDisplaySelected && !callbackXE->adlsDisplayHooksReady))return nullptr;
  if (!callbackXE->tglAcceleratorRequested) return nullptr;
 	auto pci = OSDynamicCast(IOPCIDevice, provider);
@@ -14931,13 +17143,22 @@ void XE::wrapTGLHostIRQClassEnable(void *bridge) {
  auto owner=*reinterpret_cast<void **>(static_cast<uint8_t *>(bridge)+0x10);
  auto r=owner && owner==tglHost.owner ? tglFBIRQBegin(5,callbackXE->tglObservationController,
   reinterpret_cast<uintptr_t>(bridge),reinterpret_cast<uintptr_t>(__builtin_return_address(0))) : nullptr;
+ xelpIRQStop(bridge); // Join the previous epoch before native resets its latch/masks.
+ if(!xelpIRQBind(bridge)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("XELPVideoIRQReady",false);
+  SYSLOG("igfx","video IRQ bridge already owned");return;
+ }
  FunctionCast(wrapTGLHostIRQClassEnable,callbackXE->orgTGLHostIRQClassEnable)(bridge);
+ xelpIRQStart(bridge);
+ IORegistryEntry::getRegistryRoot()->setProperty("XELPVideoIRQReady",xelpIRQInstalled);
  tglFBIRQEnd(r,0);
 }
 void XE::wrapTGLHostIRQClassDisable(void *bridge) {
  auto owner=*reinterpret_cast<void **>(static_cast<uint8_t *>(bridge)+0x10);
  auto r=owner && owner==tglHost.owner ? tglFBIRQBegin(6,callbackXE->tglObservationController,
   reinterpret_cast<uintptr_t>(bridge),reinterpret_cast<uintptr_t>(__builtin_return_address(0))) : nullptr;
+ xelpIRQStop(bridge);
+ IORegistryEntry::getRegistryRoot()->setProperty("XELPVideoIRQReady",false);
  FunctionCast(wrapTGLHostIRQClassDisable,callbackXE->orgTGLHostIRQClassDisable)(bridge);
  tglFBIRQEnd(r,0);
 }
@@ -14980,6 +17201,18 @@ void XE::wrapTGLHostSWInterrupt(void *streamer,void *source,int count) {
  tglHostIRQEnd(r);
 }
 
+// Terminal diagnostics can run on interrupt paths: no allocation, sleeping,
+// or waiting for another CPU. The first fatal report owns these bytes until
+// panic; a concurrent/reentrant report uses only the short fallback message.
+struct TGLFatalLogStorage {
+ volatile uint32_t claimed {};
+ struct {
+  struct {char trail[1800],vm[1800],loads[1000];} csb;
+  struct {char detail[1400],boundary[1400],preStart[640];} guc;
+ } bytes {};
+ bool claim() {return __sync_bool_compare_and_swap(&claimed,0,1);}
+};
+static TGLFatalLogStorage tglFatalLogStorage;
 static void tglHostCSBFatal(const char *reason,const uint32_t *entry,void *failedStreamer=nullptr);
 
 namespace {
@@ -15271,6 +17504,18 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
    if (active>1 || !*reinterpret_cast<void **>(io.streamer+0x38+active*16)) {
     const uint32_t words[] {entry.flags,entry.identity};
     tglHostCSBFatal("ElementSwitch-second-item-null",words);
+   }
+   if (event.kind==TGLCSB::Kind::SameContextElementComplete ||
+       event.kind==TGLCSB::Kind::SameContextElementWait) {
+    // Only dispatch when the donor really queued this context in both
+    // elements (item -> hardware context, context ID at +0x7C, as the
+    // donor's ContextStatusBufferValidate reads it for the first item).
+    auto item=*reinterpret_cast<uint8_t **>(io.streamer+0x38+active*16);
+    auto context=*reinterpret_cast<uint8_t **>(item);
+    if (!context || *reinterpret_cast<uint32_t *>(context+0x7C)!=event.to.id) {
+     const uint32_t words[] {entry.flags,entry.identity};
+     tglHostCSBFatal("SameContext-second-item-mismatch",words);
+    }
    }
   }
   tglCSBMethods[handler](streamer,&entry);
@@ -15741,6 +17986,84 @@ void XE::wrapTGLSurfaceAux(void *resource,void *entry,uint32_t *surface,uint32_t
  if (tglCorrectCCSAlignment(surface)) __atomic_fetch_add(&tglCCSAlignmentCounts[2],1,__ATOMIC_RELAXED);
 }
 
+bool XE::installTGLSchedulerPush(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+    // Keep native enqueue/notify and its no-progress retry allowance.
+    // Qualify the queue, stamp stride and wait-record consumer layouts.
+    const char *schedulerPush="__ZN12IGScheduler54pushEP17IGHardwareContextjjbb";
+    const char *getStamps="__ZNK11IGAccelTask9getStampsEv";
+    const uint8_t pushHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x28,0x44,0x89,0x4D,0xC8,0x44,0x89,0x45,0xCC,0x89,0x4D,0xD0,0x89,0x55,0xD4,0x48,0x89,0x75,0xC0};
+    const uint8_t queueLayout[] {0x48,0x8B,0x86,0xB8,0x00,0x00,0x00,0x48,0x63,0x40,0x20,0x48,0x89,0x7D,0xB8,0x4C,0x8B,0xBC,0xC7,0xA0,0x0A,0x00,0x00,0x4D,0x8B,0xB7,0x48,0x40,0x00,0x00,0x41,0xFF,0xC6,0x41,0x81,0xE6,0xFF,0x01,0x00,0x00,0xBB,0xA8,0x61,0x00,0x00};
+    const uint8_t nativeSleep[] {0x4C,0x89,0xE7,0x31,0xF6,0xBA,0x64,0x00,0x00,0x00,0xB9,0xE8,0x03,0x00,0x00,0xE8,0x00,0x00,0x00,0x00,0x31,0xFF,0xE8,0x00,0x00,0x00,0x00,0x48,0xFF,0xCB,0x75,0xD4,0xEB,0x7B};
+    const uint8_t nativeNotify[] {0x4D,0x89,0xB7,0x48,0x40,0x00,0x00,0x0F,0xB6,0x73,0x6C,0x48,0x8B,0x7D,0xB8,0xE8,0x8D,0xF1,0xFF,0xFF};
+    const uint8_t waitLayout[] {0x49,0xC1,0xE6,0x05,0x4E,0x8D,0xA4,0x33,0x00,0x14,0x00,0x00};
+    const uint8_t dependencyFlag[] {0x4A,0x8D,0xBC,0x33,0x08,0x14,0x00,0x00,0x8B,0x07,0x0F,0xBA,0xE0,0x10,0x72,0x6A};
+    const uint8_t dependencyConsumer[] {0x48,0x89,0x7C,0x24,0x10,0x4C,0x89,0x54,0x24,0x28,0x48,0x8B,0x43,0x10,0x48,0x8B,0xB0,0x50,0x01,0x00,0x00,0x89,0xCA,0x48,0x8D,0x7C,0x24,0x40,0xE8,0xF0,0xCA,0xFC,0xFF,0x8B,0x44,0x24,0x40,0x42,0x3B,0x84,0x33,0x0C,0x14,0x00,0x00,0x78,0x24};
+    const uint8_t stampStride[] {0x48,0x89,0xD9,0x48,0xC1,0xE1,0x06,0x44,0x8B,0x2C,0x08,0x45,0x39,0xAC,0x9C,0x78,0x14,0x00,0x00};
+    const uint8_t getStampsHead[] {0x55,0x48,0x89,0xE5,0x48,0x8B,0xBF,0x88,0x02,0x00,0x00,0x5D,0xE9,0x07,0x89,0x00,0x00};
+    const uint8_t schedulerOwner[] {0x4C,0x8B,0x7F,0x10,0x49,0x8B,0x87,0x00,0x13,0x00,0x00};
+    const uint8_t streamerOwner[] {0x48,0x8B,0x43,0x10,0xF7,0x80,0x90,0x11,0x00,0x00,0x00,0x80,0x01,0x00};
+    const uint8_t streamerScheduler[] {0x48,0x8B,0x7B,0x20,0x44,0x89,0xEE,0xE8,0x0B,0xBE,0xFF,0xFF};
+    TGLPushImportRead importRead {reinterpret_cast<TGLPushWait::NoFaultCopy>(
+        patcher.solveSymbol(KernelPatcher::KernelID,"_ml_nofault_copy"))};
+    patcher.clearError();
+    bool pushWaitReady=size>0x3CA33 &&
+        patcher.solveSymbol<mach_vm_address_t>(index,schedulerPush,address,size)==address+0x38C52 &&
+        patcher.solveSymbol<mach_vm_address_t>(index,getStamps,address,size)==address+0x8248 &&
+        !memcmp(reinterpret_cast<void *>(address+0x38C52),pushHead,sizeof(pushHead)) &&
+        !memcmp(reinterpret_cast<void *>(address+0x38C75),queueLayout,sizeof(queueLayout)) &&
+        !memcmp(reinterpret_cast<void *>(address+0x38CB5),nativeSleep,16) &&
+        !memcmp(reinterpret_cast<void *>(address+0x38CC9),nativeSleep+20,3) &&
+        !memcmp(reinterpret_cast<void *>(address+0x38CD0),nativeSleep+27,7) &&
+        XELPCall::importedCall(reinterpret_cast<const uint8_t *>(address+0x38CC4),5,address+0x38CC4,reinterpret_cast<uintptr_t>(&assert_wait_timeout),importRead) &&
+        XELPCall::importedCall(reinterpret_cast<const uint8_t *>(address+0x38CCB),5,address+0x38CCB,reinterpret_cast<uintptr_t>(&thread_block),importRead) &&
+        !memcmp(reinterpret_cast<void *>(address+0x38D3B),nativeNotify,sizeof(nativeNotify)) &&
+        !memcmp(reinterpret_cast<void *>(address+0x3B5F1),waitLayout,sizeof(waitLayout)) &&
+        !memcmp(reinterpret_cast<void *>(address+0x3B66A),dependencyFlag,sizeof(dependencyFlag)) &&
+        !memcmp(reinterpret_cast<void *>(address+0x3B749),dependencyConsumer,sizeof(dependencyConsumer)) &&
+        !memcmp(reinterpret_cast<void *>(address+0x2ABDB),stampStride,sizeof(stampStride)) &&
+        !memcmp(reinterpret_cast<void *>(address+0x8248),getStampsHead,sizeof(getStampsHead)) &&
+        !memcmp(reinterpret_cast<void *>(address+0x38D8A),schedulerOwner,sizeof(schedulerOwner)) &&
+        !memcmp(reinterpret_cast<void *>(address+0x3C920),streamerOwner,sizeof(streamerOwner)) &&
+        !memcmp(reinterpret_cast<void *>(address+0x3C9E9),streamerScheduler,sizeof(streamerScheduler));
+    patcher.clearError();
+    if(pushWaitReady) {
+        tglPushGetStamps=address+0x8248;
+        KernelPatcher::RouteRequest routes[] {{schedulerPush,wrapTGLSchedulerPush,orgTGLSchedulerPush}};
+        pushWaitReady=patcher.routeMultiple(index,routes,arrsize(routes),address,size);
+    }
+    if(!pushWaitReady)tglPushGetStamps=0;
+    patcher.clearError();
+    IORegistryEntry::getRegistryRoot()->setProperty("TGLSchedulerPushWaitReady",pushWaitReady);
+    return pushWaitReady;
+}
+
+bool XE::wrapTGLSchedulerPush(void *scheduler,void *context,uint32_t start,uint32_t end,bool first,bool last) {
+    struct Ops {
+        TGLPushMemory memory;uintptr_t scheduler,context;
+        bool sample(TGLPushWait::Snapshot &s){return TGLPushWait::capture(memory,scheduler,context,s);}
+        void sleep(){
+            static uint64_t event;
+            assert_wait_timeout(reinterpret_cast<event_t>(&event),THREAD_UNINT,100,1000);
+            thread_block(THREAD_CONTINUE_NULL);
+        }
+    } ops {{callbackXE->tglPushGetStamps},reinterpret_cast<uintptr_t>(scheduler),reinterpret_cast<uintptr_t>(context)};
+    const auto result=TGLPushWait::wait(ops);
+    if(result.decision==TGLPushWait::Decision::NoProgress)return false;
+    return FunctionCast(wrapTGLSchedulerPush,callbackXE->orgTGLSchedulerPush)(scheduler,context,start,end,first,last);
+}
+
+uint32_t XE::wrapTGLMTLBlitExecute(uint32_t token, void *queue, void *resources,
+    const void *command, void *descriptor, void *heaps, void *accelerator,
+    void *context, void *event) {
+    if (callbackXE->tglMTLBlitReplay && token==0x30001 && command &&
+        *reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(command)+4)==0x38) {
+        using Replay=void (*)(void *,bool);
+        reinterpret_cast<Replay>(callbackXE->tglMTLBlitReplay)(queue,false);
+    }
+    return FunctionCast(wrapTGLMTLBlitExecute,callbackXE->orgTGLMTLBlitExecute)(
+        token,queue,resources,command,descriptor,heaps,accelerator,context,event);
+}
+
 void XE::wrapTGLBlitDeferredInit(void *context,void *params,const void *rects) {
  // r310 contrast: preserve the original init commands and separate their
  // submission, but do so on first actual copy, after context construction.
@@ -15819,12 +18142,13 @@ void XE::wrapTGLHostCSB(void *streamer,uint32_t *entry,uint32_t *index) {
 // Both routes run only AFTER the native validator has rejected list state.
 // Preserve failure, enriching the persisted panic rather than suppressing it.
 static void tglHostCSBFatal(const char *reason,const uint32_t *entry,void *failedStreamer) {
+ if(!tglFatalLogStorage.claim())PANIC("igfx","concurrent CSB fatal: %s entry=%x:%x",reason,entry?entry[1]:0,entry?entry[0]:0);
  uint64_t before=0,writes=0,immediate=0,finalBad=0;
  for (uint32_t i=0;i<tglHost.maps && i<arrsize(tglHost.map);++i) {
   const auto &r=tglHost.map[i];if (!__atomic_load_n(&r.ready,__ATOMIC_ACQUIRE)) continue;
   before+=r.q[5];writes+=r.q[10];immediate+=r.q[11];finalBad+=r.q[12];
  }
- char trail[1800] {};size_t used=0;uint32_t kept=0;uint64_t streamer=reinterpret_cast<uintptr_t>(failedStreamer);
+ auto &trail=tglFatalLogStorage.bytes.csb.trail;size_t used=0;uint32_t kept=0;uint64_t streamer=reinterpret_cast<uintptr_t>(failedStreamer);
  // Locate this failure's streamer, then retain its history across interrupt
  // threads. Fixed records are read only here, after the native fatal decision.
  for (uint32_t i=tglHost.csbs<arrsize(tglHost.csb) ? tglHost.csbs : arrsize(tglHost.csb);i && kept<6;--i) {
@@ -15844,7 +18168,7 @@ static void tglHostCSBFatal(const char *reason,const uint32_t *entry,void *faile
  const bool submitted=__atomic_load_n(&submit.ready,__ATOMIC_ACQUIRE)!=0;
  // r105: persist r104's existing immutable samples on failure too. No new
  // healthy-path acquisition or MMIO access. Keep failed/absent walks explicit.
- char vm[1800] {};size_t vmUsed=0;
+ auto &vm=tglFatalLogStorage.bytes.csb.vm;size_t vmUsed=0;
  for (unsigned phase=0;phase<2;++phase) {
   const auto ready=__atomic_load_n(&tglVM.ready[phase],__ATOMIC_ACQUIRE);
   const auto v=tglVM.q[phase];
@@ -15856,7 +18180,7 @@ static void tglHostCSBFatal(const char *reason,const uint32_t *entry,void *faile
   if (count<0 || static_cast<size_t>(count)>=sizeof(vm)-vmUsed) break;
   vmUsed+=count;
  }
- char loads[1000] {};size_t loadUsed=0;unsigned keptLoads=0;
+ auto &loads=tglFatalLogStorage.bytes.csb.loads;size_t loadUsed=0;unsigned keptLoads=0;
  const TGLHostRecord *latestLoad=nullptr;
  for (uint32_t i=tglHost.loads<arrsize(tglHost.load) ? tglHost.loads : arrsize(tglHost.load);i && keptLoads<1;--i) {
   const auto &r=tglHost.load[i-1];if (!__atomic_load_n(&r.ready,__ATOMIC_ACQUIRE)) continue;
@@ -16428,8 +18752,9 @@ void XE::wrapTGLGuCHeaderPanic(void *guc) {
 		FunctionCast(wrapTGLGuCHeaderPanic, callbackXE->orgTGLGuCHeaderPanic)(guc);
 		return;
 	}
+	if(!tglFatalLogStorage.claim())PANIC("igfx","concurrent GuC CSS-header fatal");
 	auto base = *reinterpret_cast<volatile uint8_t **>(static_cast<uint8_t *>(o.accelerator) + 0x1240);
-	char detail[1400] {}; size_t used = 0;
+	auto &detail=tglFatalLogStorage.bytes.guc.detail; size_t used = 0;
 	for (uint32_t i=0; i<arrsize(o.dma) && used < sizeof(detail); ++i) {
 		const int n = snprintf(detail+used, sizeof(detail)-used, "%u:%llx ", i, o.dma[i]);
 		if (n < 0 || static_cast<size_t>(n) >= sizeof(detail)-used) break;
@@ -16437,13 +18762,13 @@ void XE::wrapTGLGuCHeaderPanic(void *guc) {
 	}
 	// Same native fatal CSS-header condition. Do not fake transfer success or
 	// continue into scheduler/firmware execution; persist the missing evidence.
-	char boundary[1400] {}; used=0;
+	auto &boundary=tglFatalLogStorage.bytes.guc.boundary; used=0;
 	for (uint32_t i=0;i<64 && used<sizeof(boundary);++i) {
 		const int n=snprintf(boundary+used,sizeof(boundary)-used,"%u:%llx ",i,o.boundary[i/32][i%32]);
 		if (n<0 || static_cast<size_t>(n)>=sizeof(boundary)-used) break;
 		used+=n;
 	}
-	char preStart[640] {}; used=0;
+	auto &preStart=tglFatalLogStorage.bytes.guc.preStart; used=0;
 	for (uint32_t i=0;i<arrsize(o.preStart) && used<sizeof(preStart);++i) {
 		const int n=snprintf(preStart+used,sizeof(preStart)-used,"%u:%llx ",i,o.preStart[i]);
 		if (n<0 || static_cast<size_t>(n)>=sizeof(preStart)-used) break;
@@ -17138,6 +19463,18 @@ void XE::wrapTGLDisableAUXPower(void *power, uint32_t ddi) {
 }
 
 uint32_t XE::wrapTGLRunAUX(void *port, uint32_t command, uint32_t *packet, uint32_t length, bool flag) {
+	// No-eDP is explicit wiring intent. DDI0 alone is not evidence of absence:
+	// the same physical connector can be configured for external DP or HDMI.
+	if (callbackXE->tglActive && !callbackXE->display13FramebufferRequested &&
+		checkKernelArgument("-wex-no-edp") && port) {
+		auto config = *reinterpret_cast<const uint32_t **>(static_cast<uint8_t *>(port) + 0x548);
+		if (config && config[0] == 0 && config[4] == 2) {
+			static uint32_t count {};
+			IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeNoEDPAUXCount",
+				__sync_add_and_fetch(&count, 1), 32);
+			return kIOReturnNoDevice;
+		}
+	}
 	const auto header = packet && length >= 4 ? packet[0] : 0;
 	const uint32_t args = length | (static_cast<uint32_t>(flag) << 16);
 	tglAUXRecord(port, 0, false, 0, command, args, header, header);
@@ -17541,23 +19878,190 @@ uint32_t XE::wrapTGLGMBus(void *controller, uint32_t bus, uint32_t speed, void *
 	return result;
 }
 
+bool XE::selectTGLBootDepth(bool update, void *controller, void *fb, void *path, void *params,
+                            const void *timing, void *scaler) {
+    using Display13FBMemory::field;
+    auto self = callbackXE;
+    if (!fb || !path || !timing || !params || !controller || controller != self->tglObservationController ||
+        field<void *>(fb,0x1d0) != controller) return update;
+    const auto pipe = field<uint32_t>(path,0x3640);
+    if (pipe >= 4) return update;
+    auto &boot = tglBootPanels[pipe];
+    unsigned phase = __atomic_load_n(&boot.phase,__ATOMIC_ACQUIRE);
+    if (phase == Finished || phase == Unseen) return update;
+    if (phase == Checking || !__atomic_compare_exchange_n(&boot.phase,&phase,Checking,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+        endTGLBootMode(path);
+        return update;
+    }
+    const auto mode = field<uint32_t>(fb,0x4250);
+    void *port = field<void *>(path,0x3648);
+    const auto ddi = tglPanelDepthPort(port);
+    const auto wanted = static_cast<uint32_t *>(params);
+    uint32_t record[] = {pipe, phase, uint32_t(update), boot.firmware.func, wanted[1], 0};
+    const auto finish = [&](unsigned reason) {
+        __atomic_store_n(&boot.phase,Finished,__ATOMIC_RELEASE);
+        record[5]=reason;
+        IORegistryEntry::getRegistryRoot()->setProperty("TGLBootDepthEnd",record,sizeof(record));
+        return update;
+    };
+    if (!update || ddi > 1 || ((boot.firmware.func >> 27) & 15) != ddi+1 ||
+        !self->orgTGLReadAUX || (phase == Retained && (boot.fb != fb || boot.path != path ||
+        boot.mode != mode || memcmp(&boot.request,timing,sizeof(boot.request))))) return finish(1);
+    // A request which needs no depth promotion has no bootstrap alternative.
+    if (!((wanted[1] ^ boot.firmware.func) & 0x700000)) return finish(2);
+    auto access = field<void *>(controller,0xc40);
+    if (!access) return finish(3);
+    const auto read = [&](uint32_t reg) {
+        return FunctionCast(wrapTGLRegisterRead,self->orgTGLRegisterRead)(access,reg);
+    };
+    const auto sameSource = [&] {
+        Display13Handoff::Stream live {};
+        return TGLEDPHandoff::capture(read,pipe,live) && !memcmp(&boot.firmware,&live,sizeof(live)) &&
+            !(read(0x60410+pipe*0x1000) & 0xc006);
+    };
+    if (!sameSource()) return finish(4);
+    const auto aux = [&](uint32_t reg,void *out,uint32_t size) {return !wrapTGLReadAUX(port,reg,out,size);};
+    Display13Handoff::Receiver sink {}, confirmed {};
+    if (!Display13Handoff::receiver(aux,boot.firmware.lanes(),true,sink)) return finish(5);
+    uint32_t plan[0xf0/4];
+    memcpy(plan,params,sizeof(plan));
+    if (!TGLEDPHandoff::propose(boot.firmware,sink,timing,plan)) return finish(6);
+    if (FunctionCast(wrapTGLRetainedMode,self->orgTGLRetainedMode)(controller,fb,path,plan,timing,scaler))
+        return finish(7);
+    if (!Display13Handoff::receiver(aux,boot.firmware.lanes(),true,confirmed) ||
+        sink.symbolKHz != confirmed.symbolKHz || sink.enhanced != confirmed.enhanced ||
+        sink.alternateReset != confirmed.alternateReset || !sameSource()) return finish(8);
+    boot.fb=fb; boot.path=path; boot.mode=mode;
+    memcpy(&boot.request,timing,sizeof(boot.request));
+    unsigned checking=Checking;
+    if (!__atomic_compare_exchange_n(&boot.phase,&checking,Retained,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))
+        return finish(9);
+    if (prepareDisplay12RGBMode(controller,path,plan,true)) {
+        // The full modeset uses the original requested depth, which can
+        // differ from the rejected boot alternative.
+        Display13Handoff::RGBStreamDepth requested {};
+        if (Display13Handoff::RGBStreamDepth::requested(wanted,ddi,requested))
+            wanted[3]=requested.notification(wanted[3]);
+        return finish(11);
+    }
+    // setupClocks cached the proposed port clock on the framebuffer. The
+    // donor recomputes it at the next modeset; this partial mode uses the GOP clock.
+    const uint64_t linkHz = uint64_t(sink.symbolKHz) * 1000;
+    memcpy(static_cast<uint8_t *>(fb) + 0x4358, &linkHz, sizeof(linkHz));
+    memcpy(params,plan,sizeof(plan));
+    record[5]=10;
+    IORegistryEntry::getRegistryRoot()->setProperty("TGLBootDepthKept",record,sizeof(record));
+    return false;
+}
+
+// hwSetMode copies CRTCParams into the path on a partial update, without
+// programming the MSA. paramsFbCompare checks MSA bit 14 but omits BPC.
+// Reconcile the live stream and the copy used by subsequent setColorMode.
+// Full modesets own the transition to a new link depth.
+bool XE::wrapTGLRetainedMode(void *controller, void *fb, void *path, void *params,
+                             const void *timing, void *scaler) {
+    auto self=callbackXE;
+    const auto native=FunctionCast(wrapTGLRetainedMode,self->orgTGLRetainedMode);
+    if (reinterpret_cast<uintptr_t>(__builtin_return_address(0))!=self->tglRetainedModeCaller ||
+        !controller || controller!=self->tglObservationController || !fb || !path || !timing || !params ||
+        Display13FBMemory::field<void *>(fb,0x1d0)!=controller)
+        return native(controller,fb,path,params,timing,scaler);
+    const bool rgb=Display13FBMemory::field<uint16_t>(timing,0x88)==1;
+    auto mode=static_cast<uint32_t *>(params);
+    if (rgb) prepareDisplay12RGBMode(controller,path,mode,false);
+    const bool update=native(controller,fb,path,params,timing,scaler);
+    if (update) return selectTGLBootDepth(true,controller,fb,path,params,timing,scaler);
+    // A native partial decision also ends any bootstrap alternative.
+    selectTGLBootDepth(false,controller,fb,path,params,timing,scaler);
+    return rgb && prepareDisplay12RGBMode(controller,path,mode,true);
+}
+
+// Translate the native request before comparison. Only the retained phase
+// accesses live registers; a true result asks for a complete native modeset.
+bool XE::prepareDisplay12RGBMode(void *controller,void *path,uint32_t *mode,bool retained) {
+    using Display13FBMemory::field;
+    auto self=callbackXE;
+    auto port=field<void *>(path,0x3648);
+    auto access=field<void *>(controller,0xc40);
+    const auto pipe=field<uint32_t>(path,0x3640);
+    if (!access || !port || pipe>=4) return false;
+    auto ddi=tglPanelDepthPort(port);
+    if (ddi>1) {
+        const auto config=field<uint32_t *>(port,0x548);
+        auto platform=field<uint8_t *>(controller,0xd40);
+        if (!platform || platform!=reinterpret_cast<uint8_t *>(self->tglPlatformCopy) || !config || config[0]>=9 ||
+            config!=reinterpret_cast<uint32_t *>(platform+0x20+24*config[0]) || config[2]!=1 ||
+            field<void *>(port,0x578)!=access || field<uint8_t>(port,0x117) ||
+            field<uint32_t>(port,0x120)!=config[0] || field<uint32_t>(port,0x590)!=0x64000+0x100*config[0] ||
+            !self->tglDPSSTMode(config[0],field<uint32_t>(port,0x550))) return false;
+        ddi=config[0];
+    }
+	const auto read = FunctionCast(wrapTGLRegisterRead, self->orgTGLRegisterRead);
+	const auto write = FunctionCast(wrapTGLRegisterWrite, self->orgTGLRegisterWrite);
+	const auto offset = pipe * 0x1000U;
+    Display13Handoff::RGBStreamDepth depth {};
+    if (!Display13Handoff::RGBStreamDepth::requested(mode,ddi,depth)) return false;
+    if (depth.code==3) {
+        // TGL PRM Vol. 2c, PIPE_MISC: only 8/10/6 bpc can be dither
+        // targets. A 12-bpc RGB transport must disable dithering and
+        // clear the reserved target before native enablePipe writes it.
+        mode[12]&=~0xf0U;
+        mode[3]=depth.notification(mode[3]);
+    }
+    if (!retained) return false;
+    const auto plannedPipe=mode[12];
+    // On Display12 these bits describe dithering, independently of the
+    // SST transport. Only repair a known dither target. Even the donor's
+    // 12-bpc dither encoding still needs a coherent transport notification.
+    const bool knownDither=depth.code<3 && ((plannedPipe>>5)&7)==depth.code;
+    mode[3]=depth.notification(mode[3]);
+    if (read(access,0x60400+offset)!=mode[1]) return true;
+    const auto pipeMisc=read(access,0x70030+offset);
+    const auto msa=read(access,0x60410+offset);
+    if (pipeMisc==UINT32_MAX || msa==UINT32_MAX || (msa&0xc006) || (pipeMisc&0x08000800U)) return true;
+    const auto correctedMSA=depth.notification(msa);
+	auto correctedPipe = pipeMisc;
+	if (depth.code==3)
+        correctedPipe=pipeMisc&~0xf0U;
+    else if (knownDither && (pipeMisc & plannedPipe & 0x10) != 0)
+		correctedPipe = (pipeMisc & ~0xe0U) | (plannedPipe & 0xe0U);
+	if (pipeMisc != correctedPipe) write(access, 0x70030 + offset, correctedPipe);
+	if (msa != correctedMSA) write(access, 0x60410 + offset, correctedMSA);
+	if ((pipeMisc!=correctedPipe && read(access,0x70030+offset)!=correctedPipe) ||
+        (msa!=correctedMSA && read(access,0x60410+offset)!=correctedMSA)) return true;
+    uint32_t state[] = {ddi, pipe, mode[1], pipeMisc, correctedPipe, msa, correctedMSA};
+	IORegistryEntry::getRegistryRoot()->setProperty("TGLRetainedDepthLast", state, sizeof(state));
+	return false;
+}
+
 // Successful base reads belong to a concrete port, not an FB index. Clear
 // failed/invalid reads so old EDID cannot constrain a replacement connection.
 struct TGLPanelDepthCache {void *port {}; uint32_t maximum {};};
 static TGLPanelDepthCache tglPanelDepthCache[2]; // protected by tglAUXLock
+void XE::resetPanelDepth() {
+ if(!tglAUXLock)return;IOSimpleLockLock(tglAUXLock);
+ for(auto &cache:tglPanelDepthCache)cache={};IOSimpleLockUnlock(tglAUXLock);
+}
 uint32_t XE::tglPanelDepthPort(void *port) {
  auto s=callbackXE;auto p=static_cast<uint8_t *>(port);
  auto c=static_cast<uint8_t *>(s->tglObservationController);
  if(!p || !c || !s->tglActive || !s->tglPanelDepthReady || !tglAUXLock ||
-    (XELP::displayAdapter(s->xeProfile.family)!=XELP::DisplayAdapter::TGL && !s->adlsDisplaySelected))return 9;
+    (XELP::displayAdapter(s->xeProfile.family)!=XELP::DisplayAdapter::TGL && !s->adlsDisplaySelected && !s->display13FramebufferRequested))return 9;
  auto cfg=*reinterpret_cast<uint32_t **>(p+0x548);
  if(!cfg || cfg[0]>1 || cfg[2]!=0 || cfg[3]!=0 || p[0x117] ||
     *reinterpret_cast<void **>(p+0x578)!=*reinterpret_cast<void **>(c+0xC40) ||
     !s->firmwarePorts.valid() || !(s->firmwarePorts.present&(1U<<cfg[0])) ||
     !s->firmwarePorts.port[cfg[0]].internal() || !s->firmwarePorts.port[cfg[0]].dp())return 9;
  if(s->adlsDisplaySelected && !s->adlsWiring.boundPanel(s->tglPlatformCopy,cfg))return 9;
+ if(s->display13FramebufferRequested && (!Display13FBTopology::selected(s->adlnPlatform,cfg,s->adlnOutputWiring) || !(s->adlnOutputWiring.panel&(1U<<cfg[0]))))return 9;
  return cfg[0];
 }
+void XE::cachePanelDepth(void *port,uint32_t block,const uint8_t *data,uint32_t result) {
+ if(block!=1)return;const auto ddi=tglPanelDepthPort(port);if(ddi>1)return;
+ const auto maximum=!result?TGLPanelDepth::maximum(data,128):0;
+ IOSimpleLockLock(tglAUXLock);tglPanelDepthCache[ddi]={port,maximum};IOSimpleLockUnlock(tglAUXLock);
+}
+
 void XE::wrapTGLModeTiming(void *controller,void *fb,void *timing) {
  FunctionCast(wrapTGLModeTiming,callbackXE->orgTGLModeTiming)(controller,fb,timing);
  auto b=static_cast<uint8_t *>(fb);auto t=static_cast<uint8_t *>(timing);
@@ -17587,15 +20091,7 @@ uint32_t XE::wrapTGLPortDDC(void *port, uint32_t block, uint8_t *data, bool forc
 	tglTrace(1, id, false, block, force, 0, 0);
 	const auto r = FunctionCast(wrapTGLPortDDC, callbackXE->orgTGLPortDDC)(port, block, data, force);
 	tglTrace(1, id, true, block, force, r, 0);
-	if(block==1) {
-		const auto ddi=tglPanelDepthPort(port);
-		if(ddi<2) {
-			const auto maximum=r==0 ? TGLPanelDepth::maximum(data,128) : 0;
-			IOSimpleLockLock(tglAUXLock);
-			tglPanelDepthCache[ddi]={port,maximum};
-			IOSimpleLockUnlock(tglAUXLock);
-		}
-	}
+	cachePanelDepth(port,block,data,r);
 	if (r == 0 && data && (block == 1 || block == 2)) {
 		char key[40]; snprintf(key, sizeof(key), "TGLWEGPort%uDDC%s", id, block == 1 ? "Base" : "Extension");
 		IORegistryEntry::getRegistryRoot()->setProperty(key, data, 128);
@@ -18134,6 +20630,7 @@ void XE::wrapTGLControllerStop(void *controller, IOService *provider) {
   __atomic_store_n(&s->tglStopInProgress,false,__ATOMIC_RELEASE);return;
  }
  if(__atomic_load_n(&tglBootstrapAUX.enabled,__ATOMIC_ACQUIRE))__atomic_fetch_add(&tglBootstrapAUX.stopSeen,1,__ATOMIC_RELAXED);
+ invalidateTGLBootPanels();
  tglRecordStartOrder(7,controller);
  IORecursiveLockLock(s->tglPathPoolLock);
  s->tglLeasesStopping=true;
@@ -18734,6 +21231,8 @@ uint32_t XE::wrapTGLLightUpDP(void *controller, void *fb, void *path, const void
 }
 
 uint32_t XE::wrapTGLDisableDisplay(void *controller, void *fb, void *path, uint8_t flag) {
+	if (callbackXE->tglRetainedModeCaller && controller == callbackXE->tglObservationController)
+		endTGLBootMode(path);
 	auto caller = __builtin_return_address(0);
 	tglObservePath(nullptr, path, 4, false, 0, flag, caller);
 	auto s = callbackXE;
@@ -18911,10 +21410,33 @@ bool XE::comboBeginClock(void *controller,void *port,bool enable,bool &keepPLL,v
     snapshot.mux[0]=comboClockRead(access,0x164280);
     if(s->adlsDisplaySelected)snapshot.mux[1]=comboClockRead(access,0x1642BC);
     for(unsigned i=0;i<snapshot.pllCount();++i){XELPComboClock::PLL pll;XELPComboClock::PLL::resolve(i,pll);snapshot.enable[i]=comboClockRead(access,pll.enable);}
+    if(s->display13FramebufferRequested && display13FBPower.transcoders.dsi0Pipe<3) {
+        // The adoption boundary installs the qualified source/power binding
+        // before any native clock client. Revalidate here under the shared
+        // clock mutex, then pin its PLL even when DDI_CLK_OFF_A is set.
+        const auto &source=display13FBPower.bootDSI;
+        struct IO {
+            void *access;bool parked;
+            bool ready(){return parked;}
+            bool readable(uint32_t r) {return r<Display13FBMemory::field<uint32_t>(access,0x60);}
+            uint32_t read(uint32_t r) {return XE::comboClockRead(access,r);}
+        } io {access,s->dsiRuntimePower.sleeping && !s->dsiRuntimePower.failed &&
+            s->dsiStopAttempted && s->dsiIRQParked && s->dsiResourcesReady &&
+            s->dsiStop.complete() && s->dsiPanelStop.complete};
+        const auto owner=reinterpret_cast<uintptr_t>(controller);
+        const bool retained=io.parked ? XELP::DSI::Restart::retainedStopped(
+            io,source,t.allocation,owner,s->dsiRuntimePower.host) :
+            (XELP::DSI::sourceUnchanged(io,source) &&
+             t.allocation.retain(source.identity.phy,source.identity.pll,owner,snapshot));
+        if(source.identity.pipe!=display13FBPower.transcoders.dsi0Pipe ||
+           !retained) {
+            comboClockPower(power,false);IORecursiveLockUnlock(t.lock);return false;
+        }
+    }
     const auto otherConfig=other && other!=port ? *reinterpret_cast<uint32_t **>(static_cast<uint8_t *>(other)+0x548):nullptr;
     const auto choice=enable && otherConfig ? t.allocation.share(XELPComboClock::Port(otherConfig[0]),snapshot):
         t.allocation.choose(route,snapshot,enable);
-    if(!choice.valid) {
+    if(!choice.valid || route.phy>=snapshot.slots() || t.allocation.external[route.phy]) {
         comboClockPower(power,false);IORecursiveLockUnlock(t.lock);return false;
     }
     if(enable)t.allocation.binding[route.phy]=choice.pll+1;
@@ -18948,6 +21470,194 @@ void XE::comboClockTranslateWrite(void *access,unsigned long &reg,uint32_t &valu
         tr.prepareMux([&](uint32_t r){return comboClockRead(access,r);},
             [&](uint32_t r,uint32_t v){comboClockWrite(access,r,v);},value);
     }
+}
+
+void XE::routeTGLDisplayRetention(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+    // Both functions update the same signed reference count. Their callers
+    // include panel power, AUX and color programming under different locks.
+    const char *enter = "__ZN31AppleIntelFramebufferController11enableHWDC6Ev";
+    const char *exit = "__ZN31AppleIntelFramebufferController12disableHWDC6Ev";
+    mach_vm_address_t enterFn {}, exitFn {};
+    KernelPatcher::SolveRequest symbols[] {
+        {enter, enterFn}, {exit, exitFn},
+        {"__ZN31AppleIntelFramebufferController21calculateVoltageLevelEv",tglDisplayVoltageLevel},
+        {"__ZN31AppleIntelFramebufferController18fPllRatioCdClkPairE",tglCDClockTable}
+    };
+    // Identify the counter updates used by the donor to select real edges.
+    const uint8_t increment[] = {0x8b,0x87,0x24,0x0c,0,0,0x8d,0x48,1,0x89,0x8f,0x24,0x0c,0,0};
+    const uint8_t decrement[] = {0x8b,0x87,0x24,0x0c,0,0,0x8d,0x48,0xff,0x89,0x8f,0x24,0x0c,0,0};
+    const bool known = patcher.solveMultiple(index,symbols,arrsize(symbols),address,size) &&
+        size >= 0x99fc0 + 9*12 && enterFn == address+0x47d02 && exitFn == address+0x48054 &&
+        tglPcodeFBReady && tglDisplayVoltageLevel == address+0x6bf6e && tglCDClockTable == address+0x99fc0 &&
+        !memcmp(reinterpret_cast<void *>(enterFn+0x1a),increment,sizeof(increment)) &&
+        !memcmp(reinterpret_cast<void *>(exitFn+0x19),decrement,sizeof(decrement));
+    KernelPatcher::RouteRequest routes[] {
+        {enter,wrapTGLEnableHWDC6,orgTGLEnableHWDC6},
+        {exit,wrapTGLDisableHWDC6,orgTGLDisableHWDC6}
+    };
+    if (known && !tglDC6Lock) tglDC6Lock = IOLockAlloc();
+    const bool ready = known && tglDC6Lock && patcher.routeMultiple(index,routes,arrsize(routes),address,size);
+    tglDC6Ready = ready;
+    patcher.clearError();
+    IORegistryEntry::getRegistryRoot()->setProperty("WEXTGLDisplayRetentionReady",ready);
+}
+
+void *XE::tglDisplayRetentionAccess(void *controller) {
+    if (!controller || controller != tglObservationController) return nullptr;
+    auto c = static_cast<uint8_t *>(controller);
+    auto power = *reinterpret_cast<uint8_t **>(c+0xc8);
+    auto access = *reinterpret_cast<uint8_t **>(c+0xc40);
+    if (!access || !power || *reinterpret_cast<void **>(power+0x10) != controller ||
+        *reinterpret_cast<void **>(power+0x78) != access || power[0x18] ||
+        !*reinterpret_cast<uint32_t *>(power+0x20) || !*reinterpret_cast<void **>(access+0x50) ||
+        *reinterpret_cast<uint32_t *>(access+0x60) < 0x51008) return nullptr;
+    return access;
+}
+
+void XE::saveTGLDisplayPower(void *controller) {
+    tglDisplayRetention = {};
+    auto access = tglDisplayRetentionAccess(controller);
+    auto c = static_cast<uint8_t *>(controller);
+    if (!access || *reinterpret_cast<uint32_t *>(c+0xb48) != 1 ||
+        *reinterpret_cast<uint32_t *>(c+0xc24) != 0) return;
+
+    const auto read = FunctionCast(wrapTGLRegisterRead,orgTGLRegisterRead);
+    const auto pll = read(access,0x46070);
+    const auto control = read(access,0x46000);
+    const auto reference = *reinterpret_cast<uint32_t *>(c+0xea8);
+    const auto nativeHz = *reinterpret_cast<uint64_t *>(c+0xe98);
+    if (pll == UINT32_MAX || control == UINT32_MAX || (pll>>30) != 3 || reference >= 3 ||
+        (read(access,0x51004)>>29) != reference || (read(access,0x45504)&0xb)) return;
+
+    // Use the donor's own reference-clock row to validate its cached frequency.
+    struct Gear { uint32_t ratio, decimal, hz; };
+    auto gears = reinterpret_cast<const Gear *>(tglCDClockTable) + 3*reference;
+    for (unsigned i=0; i<3; ++i) {
+        if (gears[i].hz != nativeHz || (gears[i].ratio&0xff) != (pll&0xff) ||
+            (gears[i].decimal&0x7ff) != (control&0x7ff)) continue;
+        const auto slice0 = read(access,0x45008);
+        const auto slice1 = read(access,0x44fe8);
+        if (slice0 == UINT32_MAX || slice1 == UINT32_MAX) return;
+        const unsigned requested = unsigned((slice0>>30)==3) | (unsigned((slice1>>30)==3)<<1);
+        tglDisplayRetention = {controller,nativeHz,pll,control,reference,requested};
+        return;
+    }
+}
+
+void XE::restoreTGLDisplayPower(void *controller) {
+    const auto saved = tglDisplayRetention;
+    tglDisplayRetention = {};
+    if (!saved.controller || saved.controller != controller) return;
+    auto access = tglDisplayRetentionAccess(controller);
+    auto c = static_cast<uint8_t *>(controller);
+    if (!access || *reinterpret_cast<uint32_t *>(c+0xc24) != 0 ||
+        *reinterpret_cast<uint32_t *>(c+0xea8) != saved.reference ||
+        *reinterpret_cast<uint64_t *>(c+0xe98) != saved.nativeHz) return;
+
+    const auto read = FunctionCast(wrapTGLRegisterRead,orgTGLRegisterRead);
+    if ((read(access,0x45504)&0xb) || (read(access,0x51004)>>29) != saved.reference) return;
+    const auto write = FunctionCast(wrapTGLRegisterWrite,orgTGLRegisterWrite);
+    const uint32_t before = read(access,0x46070);
+    if (!(before & 0xc0000000U)) {
+        // Resume the existing frequency only. The native frequency setter
+        // panics on lock timeout. Keep its voltage handshake and PLL sequence,
+        // but return to the caller if the hardware cannot lock.
+        if (read(access,0x46000) != saved.control) return;
+        const auto ratio = saved.pll & 0xffU;
+        if (!tglPcodeNativeReady()) return;
+        using RegisterRead = decltype(read);
+        using RegisterWrite = decltype(write);
+        struct ClockMailbox {
+            void *access;
+            RegisterRead load;
+            RegisterWrite store;
+            uint32_t length;
+            bool readable(uint32_t reg) const { return reg <= length-sizeof(uint32_t); }
+            uint32_t read(uint32_t reg) const { return load(access,reg); }
+            void write(uint32_t reg,uint32_t value) { store(access,reg,value); }
+            void delayUs(unsigned us) { IODelay(us); }
+        } io {access,read,write,*reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(access)+0x60)};
+        if (!io.readable(Display13Clock::Data1)) return;
+        TGLPcodeWait wait;
+        TGLPcodeGate::Lease<TGLPcodeWait> lease(tglPcodeGate,wait,
+            reinterpret_cast<uintptr_t>(current_thread()),TGLPcodeGate::Wait::Delay1us);
+        Display13Clock::Change transaction {};
+        if (!lease.acquired() || !Display13Clock::prepare(io,transaction)) return;
+        if (read(access,0x46070) != before || read(access,0x46000) != saved.control) return;
+        write(access,0x46070,ratio);
+        write(access,0x46070,ratio | (1U<<31));
+        uint32_t pll = read(access,0x46070);
+        for (unsigned us=0; us<200 && pll != UINT32_MAX && !(pll & (1U<<30)); ++us) {
+            IODelay(1);
+            pll = read(access,0x46070);
+        }
+        if (pll == saved.pll) {
+            write(access,0x46000,saved.control);
+        } else if (pll == (ratio | (1U<<31))) {
+            write(access,0x46070,before);
+        }
+        if (pll != saved.pll || read(access,0x46070) != saved.pll ||
+            read(access,0x46000) != saved.control) return;
+        const auto voltage = reinterpret_cast<uint32_t (*)(void *)>(tglDisplayVoltageLevel)(controller);
+        if (!Display13Clock::mailbox(io,transaction,voltage)) return;
+    }
+    if (read(access,0x46070) != saved.pll || read(access,0x46000) != saved.control) return;
+
+    // A retained PG1 reference keeps the normal engine-enable path from
+    // running again. Restore only requests actually owned before DC6.
+    const uint32_t regs[] = {0x45008,0x44fe8};
+    for (unsigned i=0; i<arrsize(regs); ++i) {
+        if (!(saved.requestedSlices & (1U<<i))) continue;
+        const uint32_t value = read(access,regs[i]);
+        if (value == UINT32_MAX || (value>>30) == 3) continue;
+        if (!(value & (1U<<31))) write(access,regs[i],value | (1U<<31));
+        read(access,regs[i]); // posting read before checking the power acknowledgement
+        IODelay(10);
+        const uint32_t restored = read(access,regs[i]);
+        if (restored == UINT32_MAX || (restored>>30) != 3)
+            SYSLOG("igfx","DBUF slice %u did not resume (0x%x)",i,restored);
+    }
+}
+
+void XE::wrapTGLEnableHWDC6(void *controller) {
+    auto self = callbackXE;
+    const auto native = FunctionCast(wrapTGLEnableHWDC6,self->orgTGLEnableHWDC6);
+    if (!self->tglDC6Ready || !controller || controller != self->tglObservationController) {
+        native(controller);
+        return;
+    }
+    IOLockLock(self->tglDC6Lock);
+    const auto c = static_cast<uint8_t *>(controller);
+    if (*reinterpret_cast<uint32_t *>(c+0xb48) == 1 && *reinterpret_cast<int32_t *>(c+0xc24) == 0)
+        self->saveTGLDisplayPower(controller);
+    native(controller);
+    IOLockUnlock(self->tglDC6Lock);
+}
+
+void XE::wrapTGLDisableHWDC6(void *controller) {
+    auto self = callbackXE;
+    const auto native = FunctionCast(wrapTGLDisableHWDC6,self->orgTGLDisableHWDC6);
+    if (!self->tglDC6Ready || !controller || controller != self->tglObservationController) {
+        native(controller);
+        return;
+    }
+    IOLockLock(self->tglDC6Lock);
+    const auto c = static_cast<uint8_t *>(controller);
+    const bool last = *reinterpret_cast<uint32_t *>(c+0xb48) == 1 &&
+        *reinterpret_cast<int32_t *>(c+0xc24) == 1;
+    bool enabled = false;
+    if (last && self->tglDisplayRetention.controller == controller) {
+        if (auto access = self->tglDisplayRetentionAccess(controller)) {
+            const auto read = FunctionCast(wrapTGLRegisterRead,self->orgTGLRegisterRead);
+            enabled = (read(access,0x45504) & 0xb) == 2;
+        }
+    }
+    native(controller);
+    if (last) {
+        if (enabled) self->restoreTGLDisplayPower(controller);
+        else self->tglDisplayRetention = {};
+    }
+    IOLockUnlock(self->tglDC6Lock);
 }
 
 void XE::wrapTGLComboEnableClocks(void *controller,void *port,void *other,uint32_t *params) {
@@ -19460,6 +22170,13 @@ uint32_t XE::wrapTGLPixelInfo(void *fb, int mode, int depth, int aperture, void 
 	if (!result && info) memcpy(r + 6, info, 172);
 	char key[48]; snprintf(key, sizeof(key), "TGLPixelFB%uDepth%d", *reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(fb) + 0x1DC), depth);
 	IORegistryEntry::getRegistryRoot()->setProperty(key, r, sizeof(r));
+    if(dsiModeTarget(static_cast<IOService *>(fb))) {
+        DSIModeScope scope(static_cast<IOService *>(fb));
+        for(unsigned i=0;scope.lock && i<dsiFixedMode.offerCount;++i)if(dsiFixedMode.offered[i].reservedA[0]==static_cast<uint32_t>(mode)) {
+            snprintf(key,sizeof(key),"WEXDSIPixelInfo%u",i);
+            IORegistryEntry::getRegistryRoot()->setProperty(key,r,sizeof(r));break;
+        }
+    }
 	return result;
 }
 IOMemoryDescriptor *XE::wrapTGLAperture(void *fb, int aperture) {
@@ -20172,6 +22889,12 @@ void XE::tglComboAUXReference(void *port,bool acquire) {
 }
 
 uint32_t XE::wrapTGLDisablePort(void *port) {
+	if (callbackXE->tglRetainedModeCaller) {
+		const auto ddi=tglPanelDepthPort(port);
+		for (auto &boot : tglBootPanels)
+			if (ddi < 2 && ((boot.firmware.func >> 27) & 15) == ddi+1)
+				__atomic_store_n(&boot.phase,Finished,__ATOMIC_RELEASE);
+	}
 	const auto result=FunctionCast(wrapTGLDisablePort,callbackXE->orgTGLDisablePort)(port);
 	tglComboAUXReference(port,false);
 	return result;
@@ -20338,3 +23061,13 @@ void XE::wrapTGLWriteDekel(void *port, uint32_t index, uint32_t value) {
 		IORegistryEntry::getRegistryRoot()->setProperty("TGLDekelRejectedWrite", index, 32);
 	}
 }
+
+// DSI attachment implementations share this translation unit intentionally.
+// Common eDP/DP/HDMI dispatch, private resource owners and hook call sites stay
+// above; these fragments do not introduce another driver or a shared ABI.
+#include "kern_dsi_adapter_boot.inc"
+#include "kern_dsi_adapter_backing.inc"
+#include "kern_dsi_adapter_modes.inc"
+#include "kern_dsi_adapter_lifecycle.inc"
+#include "kern_display13_framebuffer_power.inc"
+#include "kern_dsi_adapter_diagnostics.inc"

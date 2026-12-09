@@ -37,19 +37,19 @@ int main() {
     auto bytes=table(envy,true);
     auto strict=parse(bytes.data(),bytes.size(),Family::AlderLakeP);
     assert(strict.status==Status::Conflict && !display13PanelDP(strict));
-    auto tolerant=parse(bytes.data(),bytes.size(),Family::AlderLakeP,true);
+    auto tolerant=parse(bytes.data(),bytes.size(),Family::AlderLakeP,nullptr,true);
     assert(tolerant.valid() && tolerant.present==3 && tolerant.duplicates==1);
     assert(tolerant.port[1].type==0x1806); // first child for B wins, as in Linux
     assert(tolerant.panel.valid && tolerant.panel.ddi==0 && tolerant.panel.type==2 && tolerant.panel.delays[0]==2100);
     assert(display13PanelDP(tolerant)==1);
     // Two internal panels without preferA remain unassociated.
-    auto twoPanels=parse(bytes.data(),bytes.size(),Family::AlderLakeP,false);
+    auto twoPanels=parse(bytes.data(),bytes.size(),Family::AlderLakeP,nullptr,false);
     assert(!twoPanels.panel.valid);
     // The Combo A DP route is not offered for a non-A panel, a shared AUX A,
     // an HDMI A record or a VBT without panel blocks.
     // Panel blocks are optional (PnP-selected panel type 0xFF): the route only
     // needs the internal DP child on Combo A.
-    auto noPanel=table(envy,false);auto q=parse(noPanel.data(),noPanel.size(),Family::AlderLakeP,true);
+    auto noPanel=table(envy,false);auto q=parse(noPanel.data(),noPanel.size(),Family::AlderLakeP,nullptr,true);
     assert(q.valid() && !q.panel.valid && display13PanelDP(q)==1);
     auto shared=tolerant;shared.present|=1U<<3;shared.port[3]={0x68c6,9,0,0x40,0xc0,0};
     assert(!display13PanelDP(shared));
@@ -59,9 +59,9 @@ int main() {
     // Wiring: Combo A fixed DP is admitted only with the explicit comboDP mask.
     Display13OutputWiring w;w.valid=true;w.dp=1;
     assert(w.described() && !Display13FBTopology::supportedWiring(w,true) &&
-        Display13FBTopology::supportedWiring(w,true,1));
-    assert(!Display13FBTopology::supportedWiring(w,true,2)); // Combo B is not part of this route.
-    auto b=w;b.dp=2;assert(!Display13FBTopology::supportedWiring(b,true,1));
+        Display13FBTopology::supportedWiring(w,true,false,1));
+    assert(!Display13FBTopology::supportedWiring(w,true,false,2)); // Combo B is not part of this route.
+    auto b=w;b.dp=2;assert(!Display13FBTopology::supportedWiring(b,true,false,1));
     // The firmware DP GOP on DDI A selects the boot connector only via DP.
     assert(Display13FBTopology::bootDDI(w,0x8A010106,true)==0);
     assert(Display13FBTopology::bootDDI(w,0x8A010106,false)==UINT32_MAX);
@@ -85,15 +85,16 @@ int main() {
     std::string fixture=__FILE__;fixture=fixture.substr(0,fixture.rfind('/')+1)+"fixtures/hp-envy-x360-13-bf-vbt.bin";
     if(FILE *f=fopen(fixture.c_str(),"rb")) {
         std::vector<uint8_t> raw(65536);raw.resize(fread(raw.data(),1,raw.size(),f));fclose(f);
-        auto real=parse(raw.data(),raw.size(),Family::AlderLakeP,true);
+        auto real=parse(raw.data(),raw.size(),Family::AlderLakeP,nullptr,true);
         assert(real.valid() && real.version==247 && real.duplicates==1 && !real.panel.valid);
         assert(real.present==(3U|(0xFU<<3)) && real.port[0].type==0x1806 && real.port[0].aux==0x40);
         assert(real.port[1].type==0x1806); // eDP-B placeholder wins over the later HDMI-B child
         assert(display13PanelDP(real)==1);
-        auto fixed=display13Fixed(real,Display13OutputWiring::Physical);
-        assert(fixed.valid && !fixed.hdmi && !fixed.dp); // TC children are Type-C capable, not fixed
+        auto fixed=display13Fixed(real,Display13OutputWiring::Physical,Family::AlderLakeP);
+        assert(fixed.valid && !fixed.hdmi && fixed.dp==0x78 && fixed.typeC==0x78); // 4 USB-C DP-Alt TC ports
         fixed.dp|=display13PanelDP(real);
-        assert(Display13FBTopology::supportedWiring(fixed,true,1) && fixed.selected()==1);
+        assert(Display13FBTopology::supportedWiring(fixed,true,false,1) && fixed.selected()==0x79 && fixed.dp==0x79);
+        assert(!Display13FBTopology::supportedWiring(fixed,true,false,0));
         assert(parse(raw.data(),raw.size(),Family::AlderLakeP).status==Status::Conflict);
     } else assert(!"missing VBT fixture");
     puts("adlp_panel_dp ok");

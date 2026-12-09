@@ -22,6 +22,7 @@
 //     by device id, only when nothing is attached (or only a client that never matched).
 //  Measured on a Dell XPS 13 Plus 9320 (i7-1360P): Geekbench 7 single-core 1269 -> 1697, multi-core 5859 -> 6148,
 //  one-thread clock 3.3 -> 4.3-4.85 GHz, idle package ~4.6 -> ~3.3 W.
+#include "kern_xelp_os.hpp"
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_patcher.hpp>
 #include <IOKit/IOLib.h>
@@ -29,6 +30,7 @@
 #include <kern/thread_call.h>
 #include <sys/sysctl.h>
 
+extern "C" const char version[];
 extern "C" void mp_rendezvous_no_intrs(void (*fn)(void *), void *arg);
 
 static inline uint64_t xpRdmsr(uint32_t m) { uint32_t lo, hi; asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m)); return ((uint64_t)hi << 32) | lo; }
@@ -128,6 +130,33 @@ SYSCTL_INT(_debug_xepm, OID_AUTO, cst, CTLFLAG_RD, &gXpCst, 0, "1 = C8/C10 on");
 SYSCTL_INT(_debug_xepm, OID_AUTO, d3, CTLFLAG_RD, &gXpD3, 0, "");
 SYSCTL_INT(_debug_xepm, OID_AUTO, route, CTLFLAG_RD, &gXpRoute, 0, "1 = HWP route installed");
 
+struct XpSetMultSite {
+	XELP::OS os;
+	size_t fnOff, proLen, wrOff, wrLen;
+	uint8_t pro[12], wr[16];
+};
+
+// Exact XCPM HWP request helper sites relative to _xcpm_enable_pstate_ctrs:
+// each takes the target multiplier in %edi and writes MSR 0x774 (IA32_HWP_REQUEST).
+static const XpSetMultSite kXpSetMultSites[] = {
+	// macOS 13.7.8 (22H730): push rbp; mov rbp,rsp; push r14; push rbx; mov r14d,edi
+	{ XELP::OS::Ventura, 0x1250, 10, 0x15D, 16,
+	  {0x55, 0x48, 0x89, 0xE5, 0x41, 0x56, 0x53, 0x41, 0x89, 0xFE},
+	  {0x89, 0xC8, 0x48, 0xC1, 0xEE, 0x18, 0xB9, 0x74, 0x07, 0x00, 0x00, 0x48, 0x89, 0xF2, 0x0F, 0x30} },
+	// macOS 14.8.9 (23J631): push rbp; mov rbp,rsp; push r14; push rbx; mov ebx,edi
+	{ XELP::OS::Sonoma,  0x11C0,  9, 0x16D, 16,
+	  {0x55, 0x48, 0x89, 0xE5, 0x41, 0x56, 0x53, 0x89, 0xFB},
+	  {0x89, 0xF8, 0x48, 0xC1, 0xEE, 0x18, 0xB9, 0x74, 0x07, 0x00, 0x00, 0x48, 0x89, 0xF2, 0x0F, 0x30} },
+	// macOS 15.8.1/15.8.3 (24H32/24H241): push rbp; mov rbp,rsp; push rbx; push rax; mov ebx,edi
+	{ XELP::OS::Sequoia, 0x1140,  8, 0x168, 12,
+	  {0x55, 0x48, 0x89, 0xE5, 0x53, 0x50, 0x89, 0xFB},
+	  {0x89, 0xF8, 0xC1, 0xEA, 0x18, 0xB9, 0x74, 0x07, 0x00, 0x00, 0x0F, 0x30} },
+	// macOS 26.7.1/26.7.2 (25G241/25G332): push rbp; mov rbp,rsp; push rbx; push rax; mov ebx,edi
+	{ XELP::OS::Tahoe,   0x1190,  8, 0x168, 12,
+	  {0x55, 0x48, 0x89, 0xE5, 0x53, 0x50, 0x89, 0xFB},
+	  {0x89, 0xF8, 0xC1, 0xEA, 0x18, 0xB9, 0x74, 0x07, 0x00, 0x00, 0x0F, 0x30} },
+};
+
 void xePmInstall(KernelPatcher &patcher) {
 	if (!checkKernelArgument("-wex-pm")) return;
 	gXpOn = true;
@@ -137,18 +166,21 @@ void xePmInstall(KernelPatcher &patcher) {
 	const mach_vm_address_t base = patcher.solveSymbol(KernelPatcher::KernelID, "_xcpm_enable_pstate_ctrs");
 	patcher.clearError();
 	if (base) {
-		const mach_vm_address_t fn = base + 0x1190;
-		static const uint8_t pro[] = {0x55, 0x48, 0x89, 0xE5, 0x53, 0x50, 0x89, 0xFB};   // push rbp; mov rbp,rsp; push rbx; push rax; mov ebx,edi
-		static const uint8_t wr[] = {0x89, 0xF8, 0xC1, 0xEA, 0x18, 0xB9, 0x74, 0x07, 0x00, 0x00, 0x0F, 0x30};   // +0x168: ...; mov ecx,0x774; wrmsr
-		auto *p = reinterpret_cast<const uint8_t *>(fn);
-		bool ok = true;
-		for (size_t i = 0; i < sizeof(pro); i++) if (p[i] != pro[i]) ok = false;
-		for (size_t i = 0; i < sizeof(wr); i++) if (p[0x168 + i] != wr[i]) ok = false;
-		if (ok) {
+		const auto os = XELP::kernelOS(version);
+		mach_vm_address_t fn = 0;
+		for (const auto &site : kXpSetMultSites) {
+			if (site.os != os) continue;
+			auto *p = reinterpret_cast<const uint8_t *>(base + site.fnOff);
+			bool ok = true;
+			for (size_t i = 0; i < site.proLen; i++) if (p[i] != site.pro[i]) ok = false;
+			for (size_t i = 0; i < site.wrLen; i++) if (p[site.wrOff + i] != site.wr[i]) ok = false;
+			if (ok) { fn = base + site.fnOff; break; }
+		}
+		if (fn) {
 			gXpOrgSetMult = patcher.routeFunction(fn, reinterpret_cast<mach_vm_address_t>(xpSetMult), true);
 			if (patcher.getError() != KernelPatcher::Error::NoError) { gXpOrgSetMult = 0; patcher.clearError(); }
 		}
-		gXpRoute = gXpOrgSetMult ? 1 : (ok ? 5 : 3);
+		gXpRoute = gXpOrgSetMult ? 1 : (fn ? 5 : 3);
 	} else gXpRoute = 2;
 	sysctl_register_oid(&sysctl__debug_xepm);
 	sysctl_register_oid(&sysctl__debug_xepm_hwp);

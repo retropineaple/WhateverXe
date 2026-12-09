@@ -34,7 +34,8 @@ enum class Kind : uint8_t {
 	Invalid, IdleToActive, PreemptToIdle, IdlePreempt,
 	NewQueueComplete, NewQueueWait, NewQueuePreempt, LiteRestore,
 	ElementComplete, ElementWait,
-	ActiveToIdleComplete, ActiveToIdleWait, ActiveToIdlePreempt
+	ActiveToIdleComplete, ActiveToIdleWait, ActiveToIdlePreempt,
+	SameContextElementComplete, SameContextElementWait
 };
 
 struct Event {
@@ -81,6 +82,19 @@ inline Event classify(uint64_t raw) {
 		} else if (!(event.away == event.to)) {
 			if (!event.detail) event.kind = Kind::ElementComplete;
 			else if (event.detail <= 4) event.kind = Kind::ElementWait;
+		} else if (!event.detail) {
+			// The donor never sets the submission counter, so element 0
+			// completing into an element 1 of the same context reports
+			// away == to without a new queue (i915 treats away-valid without
+			// a new queue as completion). The caller must confirm that the
+			// second queued item belongs to this context before dispatch.
+			event.kind = Kind::SameContextElementComplete;
+		} else if (event.detail <= 4) {
+			// Same donor limitation: element 0 stops on a wait (e.g. a
+			// signal-mode MI_SEMAPHORE_WAIT, 2026-11-20 panics raw
+			// 0x0005000400050004) and hardware moves on to element 1 of the
+			// same context. Same caller precondition as above.
+			event.kind = Kind::SameContextElementWait;
 		}
 	}
 	return event;
@@ -123,7 +137,8 @@ enum class Handler : uint8_t {
 // owner flags: 0x18000 disables that native wait-queue path.
 inline bool nativeSemaphoreWait(const Event &event) {
 	return event.detail == 4 && event.semaphoreWaitMode &&
-		(event.kind == Kind::ActiveToIdleWait || event.kind == Kind::ElementWait);
+		(event.kind == Kind::ActiveToIdleWait || event.kind == Kind::ElementWait ||
+		 event.kind == Kind::SameContextElementWait);
 }
 
 inline Handler handlerFor(const Event &event) {
@@ -131,8 +146,10 @@ inline Handler handlerFor(const Event &event) {
 		case Kind::IdleToActive: return Handler::IdleToActive;
 		case Kind::NewQueueComplete: case Kind::NewQueueWait:
 		case Kind::NewQueuePreempt: case Kind::LiteRestore: return Handler::NewQueue;
-		case Kind::ElementComplete: return Handler::ElementSwitch;
-		case Kind::ElementWait: return nativeSemaphoreWait(event)
+		case Kind::ElementComplete:
+		case Kind::SameContextElementComplete: return Handler::ElementSwitch;
+		case Kind::ElementWait:
+		case Kind::SameContextElementWait: return nativeSemaphoreWait(event)
 			? Handler::ElementSwitch : Handler::IncompleteElementSwitch;
 		case Kind::ActiveToIdleComplete: return Handler::ActiveToIdle;
 		case Kind::IdlePreempt: return Handler::IdlePreempt;
