@@ -1,5 +1,6 @@
 #include "kern_xe.hpp"
 #include "kern_dsi_math.hpp"
+#include "kern_display13_firmware.hpp"
 #include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/IOMemoryDescriptor.h>
 
@@ -17,6 +18,7 @@ void XE::xelpReadFirmware(IOPCIDevice *pci) {
 void XE::captureFirmware(IOPCIDevice *pci,const XELP::Profile &profile) {
     // Wiring is needed by framebuffer-only profiles before Render is admitted.
     if(!pci || !profile.displayAdmitted())return;
+    display13PanelDP=profile.mobileDisplay13() && checkKernelArgument("-wex-adlp-edp");
     // Registry IDs identify the physical owner for this boot without retaining
     // a borrowed DeviceInfo pointer. Never replace a valid early snapshot with
     // a later missing/reclaimed OpRegion, or reuse it for a different device.
@@ -41,14 +43,17 @@ void XE::captureFirmware(IOPCIDevice *pci,const XELP::Profile &profile) {
                     auto vbtMap=vbtMemory ? vbtMemory->map(kIOMapReadOnly) : nullptr;
                     if(vbtMap && vbtMap->getVirtualAddress() && vbtMap->getLength()>=region.bytes) {
                         const auto data=reinterpret_cast<const void *>(vbtMap->getVirtualAddress());
-                        firmwarePorts=XELP::VBT::parse(data,region.bytes,profile.family,identity);
+                        // Raw firmware table for diagnosis, published even when admission rejects it.
+                        publishBytes(pci,"WhateverXeVBTRaw",data,region.bytes);
+                        firmwarePorts=XELP::VBT::parse(data,region.bytes,profile.family,identity,display13PanelDP);
                         if(firmwarePorts.valid()){source=2;publishBytes(pci,"TGLVBT",data,firmwarePorts.bytes);}
                     }
                     if(vbtMap)vbtMap->release();
                     if(vbtMemory)vbtMemory->release();
                 }
                 if(!firmwarePorts.valid()) {
-                    const auto embedded=XELP::VBT::parse(bytes+0x400,region.inlineBytes,profile.family,identity);
+                    if(!region.address)publishBytes(pci,"WhateverXeVBTRaw",bytes+0x400,region.inlineBytes);
+                    const auto embedded=XELP::VBT::parse(bytes+0x400,region.inlineBytes,profile.family,identity,display13PanelDP);
                     if(embedded.valid()) {
                         firmwarePorts=embedded;source=1;
                         publishBytes(pci,"TGLVBT",bytes+0x400,firmwarePorts.bytes);
@@ -69,6 +74,11 @@ void XE::captureFirmware(IOPCIDevice *pci,const XELP::Profile &profile) {
     const auto &panel=firmwarePorts.panel;
     uint32_t panelFacts[]={panel.valid,panel.type,panel.ddi,panel.lowSwing,panel.hobl};
     pci->setProperty("WhateverXeFirmwarePanel",panelFacts,sizeof(panelFacts));
+    if(display13PanelDP) {
+        uint32_t edp[]={1,firmwarePorts.duplicates,XELP::VBT::display13PanelDP(firmwarePorts),
+            panel.backlightValid,panel.pwmPresent,panel.backlightType,panel.controller};
+        pci->setProperty("WEXADLPPanelDP",edp,sizeof(edp));
+    }
     if(firmwarePorts.valid()){firmwareOwnerID=owner;firmwareFamily=profile.family;}
     if(checkKernelArgument("-wex-dsi-audit")) {
         // Synchronous audit of the existing copied firmware property. Never

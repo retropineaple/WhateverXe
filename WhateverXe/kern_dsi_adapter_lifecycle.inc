@@ -221,6 +221,8 @@ uint32_t XE::wrapDSISetConnectionAttribute(IOService *fb,int32_t connection,uint
     recordDSIClient(fb,8,attribute,UINT32_MAX);
     const auto result=[&]() -> uint32_t {
         int token=0;
+        if(!callbackXE->adlnOutputWiring.dsi && callbackXE->display13PanelDP && attribute==0x626B6C74 && !connection)
+            return wrapPanelSetAttr(fb,connection,attribute,value);
         if(callbackXE->adlnOutputWiring.dsi) {
             if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return kIOReturnNotReady;
             DSIModeScope scope(fb);if(!scope.lock)return kIOReturnNotReady;

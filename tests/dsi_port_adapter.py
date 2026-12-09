@@ -59,9 +59,11 @@ struct XE {
  bool xelpBindProbe(void *){++providerCalls;return true;}
  static uint32_t setDSIPortMode(OSObject *,uint32_t);
  bool display13PortReady(unsigned){return true;}
+ static void display13PanelTrace(uint32_t,uint64_t,uint64_t=0,uint64_t=0,uint64_t=0,uint64_t=0){}
  static uint32_t wrapDisplay13ProbeMode(OSObject *);
  static uint32_t wrapAlderLakeNPortState(OSObject *);
 } xe,*callbackXE=&xe;
+static uint64_t display13LinkState(){return 0;}
 bool display13Offline=false;
 #define FunctionCast(f,p) reinterpret_cast<decltype(&f)>(p)
 FUNCTIONS

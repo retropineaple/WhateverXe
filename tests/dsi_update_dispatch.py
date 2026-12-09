@@ -109,7 +109,8 @@ struct XE {
   if(wakeOK){dsiRuntimePower.sleeping=false;dsiStopAttempted=false;++display13FBPower.restoreEpoch;}
   return wakeOK;
  }
- bool dsiPanelOnly=false,publicationReady=false;bool publishDSINativeMode(IOService*){return publicationReady;}
+ bool dsiPanelOnly=false,publicationReady=false,display13PanelDP=false;bool publishDSINativeMode(IOService*){return publicationReady;}
+ static uint32_t wrapPanelSetAttr(IOService*,int,uint32_t,uintptr_t){assert(false);return 1;}
  uint32_t setDSIPresentation(IOService *fb,uint32_t mode,const XELP::DSI::AppleAdapter::Timing &,uint32_t depth){
   assert(fbLock.depth && !owner);memcpy(reinterpret_cast<uint8_t *>(fb)+0x4250,&mode,sizeof(mode));memcpy(reinterpret_cast<uint8_t *>(fb)+0x4254,&depth,sizeof(depth));return 0;}
  bool dsiNativeWriterHooksReady=true;uintptr_t orgDSICursor[2]{};

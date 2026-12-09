@@ -100,8 +100,31 @@ static void eventTests() {
 	check(2, 2, true, 0, Kind::NewQueueComplete, 0, 1);
 	check(2, 2, false, 0, Kind::ElementComplete, 0, 1);
 	check(2, 2, true, 0, Kind::NewQueueComplete, 63, 0);
-	// Captured r82 event3: keep an explicit invalid classification. No bypass.
-	assert(classify(0x0001000000010000ULL).kind == Kind::Invalid);
+	// Captured r82 event3 and the 2026-11 live panic: element 0 completes
+	// into an element 1 of the same context (the donor leaves counters 0).
+	assert(classify(0x0001000000010000ULL).kind == Kind::SameContextElementComplete);
+	assert(classify(0x001A8000001A8000ULL).kind == Kind::SameContextElementComplete);
+	check(2, 2, false, 0, Kind::SameContextElementComplete);
+	for (unsigned detail = 1; detail <= 4; ++detail)
+		check(2, 2, false, detail, Kind::SameContextElementWait);
+	for (unsigned detail = 5; detail <= 15; ++detail)
+		check(2, 2, false, detail, Kind::Invalid);
+	// 2026-11-20 13:27 and 14:29 panics: ctx 10 element 0 stops on a
+	// signal-mode semaphore wait into element 1 of ctx 10. The native element
+	// switch must keep it in the wait queue (legacy flags bit 0x80), not retire it.
+	{
+		const auto wait = classify(0x0005000400050004ULL);
+		assert(wait.kind == Kind::SameContextElementWait && wait.detail == 4);
+		assert(wait.semaphoreWaitMode && nativeSemaphoreWait(wait));
+		assert(handlerFor(wait) == Handler::ElementSwitch);
+		const auto entry = legacyEntry(wait);
+		assert(entry.flags == 0x8880 && ((entry.identity >> 5) & 0x7FF) == 10);
+		// Polling-mode or other same-context waits stay unsupported.
+		const auto poll = classify(0x0005000400050000ULL);
+		assert(poll.kind == Kind::SameContextElementWait && !poll.semaphoreWaitMode);
+		assert(handlerFor(poll) == Handler::IncompleteElementSwitch);
+		assert(handlerFor(classify(0x0005000100050004ULL)) == Handler::IncompleteElementSwitch);
+	}
 	for (unsigned detail = 6; detail <= 15; ++detail) {
 		check(1, 2, false, detail, Kind::Invalid);
 		check(1, idle, true, detail, Kind::Invalid);
@@ -137,14 +160,16 @@ int main(int argc, char **argv) {
 	}
 	assert(handlerFor(classify(0x0000800503FF8000ULL)) == Handler::IncompleteToIdle);
 	assert(handlerFor(classify(0x03FF800003FF8001ULL)) == Handler::IdlePreempt);
-	assert(handlerFor(classify(0x0001000000010000ULL)) == Handler::Invalid);
+	assert(handlerFor(classify(0x0001000000010000ULL)) == Handler::ElementSwitch);
+	// Same-context non-semaphore wait: classified, but still has no handler (fatal).
+	assert(handlerFor(classify(0x0001000100010000ULL)) == Handler::IncompleteElementSwitch);
 	for (unsigned detail = 1; detail <= 4; ++detail) {
 		assert(handlerFor(classify((static_cast<uint64_t>(0x8000 | detail) << 32) | 0x10000))
 			== Handler::IncompleteElementSwitch);
 	}
 	// Feed the historical sequence through intake and classification together.
-	// Event3's unexplained same-submission transition must not be skipped or
-	// promoted into a made-up lite restore; event4 remains undispatched.
+	// Event3 is a same-context element switch, never a made-up lite restore.
+	// The whole historical sequence now drains; an invalid event still stops it.
 	{
 		State state; IO io; fresh(state, io); io.tail = 4;
 		const uint64_t sequence[] {0x03FF800000008001ULL, 0x0000800003FF8000ULL,
@@ -152,12 +177,23 @@ int main(int argc, char **argv) {
 		for (unsigned i = 0; i < 5; ++i) io.slots[i] = sequence[i];
 		unsigned accepted = 0, rejected = 0;
 		auto accept = [&](const Sample &sample) {
-			if (classify(sample.raw).kind == Kind::Invalid) { ++rejected; return false; }
+			const auto kind = classify(sample.raw).kind;
+			if (kind == Kind::Invalid) { ++rejected; return false; }
+			assert(kind != Kind::LiteRestore);
 			++accepted; return true;
 		};
-		assert(drain(state, io, accept) == Error::Rejected);
-		assert(accepted == 3 && rejected == 1 && state.head == 3);
-		assert(io.slots[4] == sequence[4]);
+		assert(drain(state, io, accept) == Error::None);
+		assert(accepted == 5 && rejected == 0 && state.head == 4);
+	}
+	{
+		State state; IO io; fresh(state, io); io.tail = 1;
+		io.slots[0] = 0x03FF800000010001ULL; io.slots[1] = 0x0001000500010000ULL; // same-context preempt: still Invalid
+		unsigned rejected = 0;
+		auto accept = [&](const Sample &sample) {
+			if (classify(sample.raw).kind == Kind::Invalid) { ++rejected; return false; }
+			return true;
+		};
+		assert(drain(state, io, accept) == Error::Rejected && rejected == 1);
 		assert(drain(state, io, accept) == Error::Rejected && rejected == 1);
 	}
 	// Independent expected modular order for every valid head/tail combination.

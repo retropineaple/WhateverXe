@@ -20,11 +20,12 @@ header = (ROOT/'WhateverXe/kern_xe.hpp').read_text()
 start = header.index('uint32_t tglTCProbeMask() const')
 mask = header[start:header.index('\n bool ', start)]
 fixture = Path(__file__).with_name('compat_producer_fixture.cpp').read_text()
-fixture = fixture.replace('// TC_MASK_METHOD', mask).replace('// PROBE_METHODS', methods)
+fixture = fixture.replace('// TC_MASK_METHOD', mask).replace('// PROBE_METHODS', methods).replace('ENVY_VBT_PATH', str(ROOT/'tests/fixtures/hp-envy-x360-13-bf-vbt.bin'))
 with tempfile.TemporaryDirectory(prefix='compat-producer-') as directory:
     exe = compile_fixture(directory, fixture)
     for mode in ['tgl-combo','tgl-tc','adls','adln-hdmi','adln-two',
                  'tc-hdmi','tc-dp','tc-alt','panel','dsi',
                  'tc-dp-missing-aux','panel-missing-power','dsi-missing-resource',
-                 'panel-alt-wait-hooks','panel-alt-wait-capability','mixed-fixed-tc']:
+                 'panel-alt-wait-hooks','panel-alt-wait-capability','mixed-fixed-tc',
+                 'envy-edp-compat-031','envy-edp-compat-046']:
         subprocess.run([str(exe), mode], check=True)

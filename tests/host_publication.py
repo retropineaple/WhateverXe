@@ -70,6 +70,9 @@ struct KernelPatcher {
  void clearError(){error=Error::NoError;}
 };
 bool PE_parse_boot_argn(const char*,void*,size_t){return false;}
+bool checkKernelArgument(const char*){return false;}
+void xePmInstall(KernelPatcher &){}
+static void dumpPanelACPITables(){}
 struct {
  using PatcherCallback=void(*)(void*,KernelPatcher&);
  std::vector<std::pair<PatcherCallback,void*>> kernelCallbacks;
@@ -109,7 +112,7 @@ struct XeHost {
  static uint32_t pendingSleepDisplays(void*);
  uintptr_t orgWSAAAttribute=0;
  static IOReturn wrapWSAAAttribute(IOFramebuffer*,uint32_t,uint32_t);
- bool backlightEnabled=false;enum {FB_DETECT,FB_RESET,FB_COPY,FB_ZEROFILL,FB_NONE,FB_TOTAL};uint32_t resetFramebuffer=FB_NONE;
+ bool backlightEnabled=false,backlightPanelEDP=false;enum {FB_DETECT,FB_RESET,FB_COPY,FB_ZEROFILL,FB_NONE,FB_TOTAL};uint32_t resetFramebuffer=FB_NONE;
  IOPCIDevice *backlightGPU=nullptr;
  struct vc_info{};vc_info consoleVinfo;bool gotConsoleVinfo=false;
  struct XE {

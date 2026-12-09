@@ -108,6 +108,8 @@ bool xelpDisplay13Device(IOPCIDevice *){return true;}
 bool xelpMemoryMatches(IOPCIDevice *){return true;}
 struct XE {
  bool display13FramebufferRequested=true,display13BootReady=true,tglActive=true,adlpDisplaySelected=true;
+ bool display13PanelDP=false,display13ComboDPReady=false,display13DPProbeReady=false;
+ uint32_t display13ComboDP() const{return display13PanelDP?1U:0U;}
  bool dsiFreePlane=true,dsiFreeScaler=true,dsiDetachPath=true,dsiRemovePath=true,dsiPipeMap=true;
  bool display13DSIModeHooksReady=true,dsiNativeWriterHooksReady=true,dsiBootProbeReady=true,dsiCacheHooksReady=true;
  bool adlnScanoutDisableFB=true,orgAlderLakeNSysMemAllocate=true,orgAlderLakeNSysMemFree=true;

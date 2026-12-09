@@ -88,8 +88,11 @@ Binding adlnInspectPathBinding(IOService *,OSObject *path,void *,const Display13
 struct {IOLock *lock;void *controller;Display13Transcoder::Bindings transcoders;XELP::DSI::Readout bootDSI;
  bool memoryFaulted=false;struct {struct {bool faulted=false;} state;} bridge;} display13FBPower;
 struct XE {
- bool dsiPanelOnly=false;bool display13DSIModeHooksReady=true;Display13OutputWiring adlnOutputWiring;void *adlnTopologyController=nullptr;
+ bool dsiPanelOnly=false,display13PanelDP=false;bool display13DSIModeHooksReady=true;Display13OutputWiring adlnOutputWiring;void *adlnTopologyController=nullptr;
  uint8_t adlnPlatform[0x1c0]{};uintptr_t orgDSIMode[9]{};
+ static uint32_t wrapPanelGetOnlineInfo(IOService *,void *,uint8_t *,uint8_t *){assert(false);return 1;}
+ static uint32_t wrapPanelCurrentMode(IOService *,int *,int *){assert(false);return 1;}
+ static uint32_t wrapPanelValidateMode(IOService *,int,const void **,const void **){assert(false);return 1;}
  static bool updateReady;
  static bool dsiNativeUpdateAllowed(IOService *){return updateReady;}
  static uint32_t wrapDSIDDC(IOService *,uint32_t,uint8_t *,uint64_t *,uint32_t,OSObject *);

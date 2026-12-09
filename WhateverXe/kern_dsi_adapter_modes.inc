@@ -231,7 +231,9 @@ uint32_t XE::wrapDSIDDC(IOService *fb,uint32_t block,uint8_t *data,uint64_t *len
 // sink. Answer only for the real adopted path and its immutable fixed mode;
 // its synthetic profile descriptor is supplied without touching AUX power.
 uint32_t XE::wrapDSIGetOnlineInfo(IOService *fb,OSObject *path,uint8_t *online,uint8_t *edid) {
-    if(!callbackXE->adlnOutputWiring.dsi)return FunctionCast(wrapDSIGetOnlineInfo,callbackXE->orgDSIMode[7])(fb,path,online,edid);
+    if(!callbackXE->adlnOutputWiring.dsi)return callbackXE->display13PanelDP ?
+        wrapPanelGetOnlineInfo(fb,path,online,edid) :
+        FunctionCast(wrapDSIGetOnlineInfo,callbackXE->orgDSIMode[7])(fb,path,online,edid);
     if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return kIOReturnNotReady;
     if(Display13FBMemory::field<uint32_t>(fb,0x1DC)) {
         // Explicit development isolation; leave physical wiring and the
@@ -258,7 +260,9 @@ uint32_t XE::wrapDSIGetOnlineInfo(IOService *fb,OSObject *path,uint8_t *online,u
 // normal-transcoder timing conversion. DSI already has a qualified GOP and
 // fixed timing. Publish that same current mode under the native FB mutex.
 uint32_t XE::wrapDSIGetCurrentMode(IOService *fb,int32_t *mode,int32_t *depth) {
-    if(!callbackXE->adlnOutputWiring.dsi)return FunctionCast(wrapDSIGetCurrentMode,callbackXE->orgDSIMode[6])(fb,mode,depth);
+    if(!callbackXE->adlnOutputWiring.dsi)return callbackXE->display13PanelDP ?
+        wrapPanelCurrentMode(fb,mode,depth) :
+        FunctionCast(wrapDSIGetCurrentMode,callbackXE->orgDSIMode[6])(fb,mode,depth);
     if(!fb || fb->getMetaClass()->getClassSize()<0x4B90)return kIOReturnNotReady;
     if(Display13FBMemory::field<uint32_t>(fb,0x1DC))return FunctionCast(wrapDSIGetCurrentMode,callbackXE->orgDSIMode[6])(fb,mode,depth);
     DSIModeScope scope(fb);
@@ -357,7 +361,9 @@ uint32_t XE::wrapDSISetDetailedTimings(IOService *fb,OSArray *array) {
 uint32_t XE::wrapDSIValidateMode(IOService *fb,int32_t mode,const void **description,const void **timing) {
     recordDSIClient(fb,2,static_cast<uint32_t>(mode),UINT32_MAX);
     const auto result=[&]() -> uint32_t {
-        if(!dsiModeTarget(fb))return FunctionCast(wrapDSIValidateMode,callbackXE->orgDSIMode[1])(fb,mode,description,timing);
+        if(!dsiModeTarget(fb))return callbackXE->display13PanelDP ?
+            wrapPanelValidateMode(fb,mode,description,timing) :
+            FunctionCast(wrapDSIValidateMode,callbackXE->orgDSIMode[1])(fb,mode,description,timing);
         if(description)*description=nullptr;if(timing)*timing=nullptr;
         DSIModeScope scope(fb);if(!scope.lock || !dsiModeCoherent(fb))return kIOReturnNotReady;
         const auto selected=dsiPresentation(mode);if(!selected)return kIOReturnBadArgument;

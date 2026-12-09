@@ -48,7 +48,8 @@ struct XE {
  static bool dsiNativeUpdateAllowed(IOService *){return !dsiFixedMode.changingThread && !dsiFixedMode.presentationFault;}
  bool releaseDSILogical(IOService *);
  uint32_t setDSIPresentation(IOService *,uint32_t,const Timing &,uint32_t=0);
- struct {unsigned dsi=1;}adlnOutputWiring;bool dsiPanelOnly=false,dsiResourcesReady=true;
+ struct {unsigned dsi=1;}adlnOutputWiring;bool dsiPanelOnly=false,dsiResourcesReady=true,display13PanelDP=false;
+ static uint32_t wrapPanelCurrentMode(IOService *,int *,int *){assert(false);return 1;}
  uintptr_t orgDSIMode[9]{},orgDSIPixelInfo=0,orgDSIDetailedValidation=0;
  bool publishDSINativeMode(IOService *){return true;}void probeDSINativeBacking(IOService *){assert(false);}
  static void recordDSIClient(IOService *,unsigned,uint64_t,uint32_t){}

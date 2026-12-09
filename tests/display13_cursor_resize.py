@@ -4,7 +4,8 @@ from pathlib import Path
 import re, subprocess, tempfile
 r=Path(__file__).resolve().parents[1]
 s=(r/'WhateverXe/kern_xe.cpp').read_text()
-body=re.search(r'void XE::adlnWMSetup\(.*?\n\}',s,re.S).group()
+lt=re.search(r'static uint64_t display13LineTimePixel\(.*?\n\}',s,re.S).group()
+body=lt+'\n'+re.search(r'void XE::adlnWMSetup\(.*?\n\}',s,re.S).group()
 code=(r/'tests/display13_cursor_resize_fixture.cpp').read_text().replace('// PRODUCTION_SETUP',body)
 with tempfile.TemporaryDirectory(prefix='cursor-resize-') as d:
  p=Path(d);(p/'test.cpp').write_text(code)

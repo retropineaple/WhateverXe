@@ -44,6 +44,8 @@ const TGLRecovery::StampOps tglRecoveryStamp {submit,wait};
 void clock_get_uptime(uint64_t *value) {*value=++ticks;}
 }
 #define arrsize(a) (sizeof(a)/sizeof((a)[0]))
+static void gpuResetTrace(uint32_t,const void *,uint64_t,uint64_t) {}
+static void gpuResetDumpAfter(void *) {}
 struct XE { static void wrapTGLRecovery(void *); };
 #include "recovery_entry.hpp"
 

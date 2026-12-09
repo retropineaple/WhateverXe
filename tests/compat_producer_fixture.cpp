@@ -3,6 +3,7 @@
 extern "C" const char version[]="Darwin Kernel Version 25.6.9: synthetic; root:xnu-test/RELEASE_X86_64";
 #include "AppleIntelTGLCompat/AppleIntelTGLCompat.cpp"
 #include "kern_display13_fb_topology.hpp"
+#include "kern_display13_firmware.hpp"
 #include "kern_xelp_display_contract.hpp"
 #include "kern_alderlake_s.hpp"
 #include "kern_tgl_tc_boot.hpp"
@@ -35,6 +36,7 @@ static bool configureBeforeAlt(void *controller,const XELP::ProbeConfig *config)
     assert(config->typeC==0 && !(config->legacy&(1U<<5)));
     return xelpConfigureDisplay(controller,config);
 }
+static uint64_t display13LinkState(){return 0;}
 static void nativeHotplug(void *,unsigned ddi,unsigned mode){assert(ddi==5 && (mode==3 || mode==4));++longPulses;}
 static void nativeShortPulse(void *,unsigned ddi,unsigned mode){assert(ddi==5 && (mode==3 || mode==4));++shortPulses;}
 // Registry is an observation boundary; the real WEX method constructs and
@@ -49,6 +51,9 @@ struct XE {
     TGLTCWiring tglTCWiring;
     uint32_t tglTCAutoCandidates=0,tglAUXParentMask=0;
     bool display13FBTopologyHooksReady=false,display13TCProbeReady=false,display13FBTCHooksReady=false;
+    bool display13DPProbeReady=false,display13PanelDP=false,display13ComboDPReady=false;
+    uint32_t display13ComboDP() const{return display13PanelDP?1U:0U;}
+    static void display13PanelTrace(uint32_t,uint64_t=0,uint64_t=0,uint64_t=0,uint64_t=0,uint64_t=0){}
     bool display13TCDPProbeReady=false,display13FBSSTHooksReady=false,display13FBAUXHooksReady=false;
     bool display13DPAltProbeReady=false,display13PanelProbeReady=false,display13PanelPowerReady=false;
     bool framebufferDonorRuntimeReady=true,display13FBPowerReferencesReady=true,display13FBEngineEnableHookReady=true;
@@ -131,12 +136,59 @@ int main(int argc,char **argv) {
         auto &w=xe.adlnOutputWiring;w.valid=true;w.hdmi=2;w.ddc[1]=3;
         // These are explicit installed-operation prerequisites, not generated
         // flags: their real hook installation is covered outside this replay.
+        xe.display13DPProbeReady=XELP::display13ProbeCapable(xelpProbeCapabilities);
         xe.display13TCProbeReady=XELP::display13TCProbeCapable(xelpProbeCapabilities);
         xe.display13TCDPProbeReady=XELP::display13TCDPProbeCapable(xelpProbeCapabilities);
         xe.display13DPAltProbeReady=XELP::display13DPAltProbeCapable(xelpProbeCapabilities);
         xe.display13FBTCHooksReady=xe.display13FBSSTHooksReady=xe.display13FBAUXHooksReady=true;
         xe.display13PanelProbeReady=(xelpProbeCapabilities(XELP::ProbeCapabilityABI,XELP::ProbeABI)&XELP::ProbeDisplay13Panel)!=0;
         xe.display13PanelPowerReady=true;
+        if(!strncmp(mode,"envy-edp-compat-",16)) {
+            // Replay the real HP Envy x360 13-bf VBT (Combo A eDP + 4 TC DP-Alt)
+            // under both WhateverXe-Graphics 0.3.1 (pre-Alt Compat 0.6.0) and
+            // 0.4.6 (DP-Alt Compat 0.8.x) so the sync-0.8.3 black-screen traps
+            // can never regress.
+            FILE *f=fopen("ENVY_VBT_PATH","rb");
+            assert(f);
+            std::vector<uint8_t> raw(65536);raw.resize(fread(raw.data(),1,raw.size(),f));fclose(f);
+            const auto ports=XELP::VBT::parse(raw.data(),raw.size(),XELP::Family::AlderLakeP,nullptr,true);
+            assert(ports.valid() && ports.version==247);
+            w=XELP::VBT::display13Fixed(ports,Display13OutputWiring::Physical,XELP::Family::AlderLakeP);
+            const auto panelDP=XELP::VBT::display13PanelDP(ports)&~w.hdmi;
+            assert(panelDP==1 && w.dp==0x78 && w.typeC==0x78);
+            w.panel&=~panelDP;w.dp|=panelDP;
+            xe.display13PanelDP=true;xe.display13ComboDPReady=true;
+            assert(Display13FBTopology::apply(platform,sizeof(platform),donor,w));
+            const bool compat031=!strcmp(mode,"envy-edp-compat-031");
+            if(compat031){xe.xelpProviderConfigureProbe=configureBeforeAlt;xe.display13DPAltProbeReady=false;}
+            assert(xe.xelpBindProbe(&controller));
+            assert(IORegistryEntry::getRegistryRoot()->bound && controller.retains==1 && access.retains==1 && map.retains==1);
+            // DDI 0 (internal OLED) must boot and probe connected on BOTH 0.3.1 and 0.4.6!
+            field<void *>(&port,0x548)=platform+0x20;
+            assert(xe.display13PortReady(0,true) && xe.display13PortReady(0,false));
+            assert(XE::wrapDisplay13ProbeMode(&port)==1);
+            assert(XE::wrapAlderLakeNPortState(&port)==2);
+            // TC1..4 DP-Alt ports: cleanly disconnected on 0.3.1 without breaking DDI 0;
+            // active DP-Alt (mode 3) on 0.4.6!
+            field<uint32_t>(mmio.data(),0x44470)=1U<<18; // TC3 (ddi=5) DP-Alt HPD
+            for(unsigned tc=3;tc<=6;++tc)assert(xe.display13PortReady(tc,false)==!compat031);
+            field<void *>(&port,0x548)=platform+0x20+24*5;
+            if(compat031) {
+                field<uint32_t>(&port,0x554)=2;
+                assert(!XE::wrapAlderLakeNPortState(&port) && field<uint32_t>(&port,0x554)==0);
+                assert(!XE::wrapDisplay13ProbeMode(&port));
+                XE::wrapDisplay13Hotplug(&controller,5,3);
+                assert(!longPulses);
+            } else {
+                assert(XE::wrapDisplay13ProbeMode(&port)==3);
+                assert(XE::wrapAlderLakeNPortState(&port)==2);
+                XE::wrapDisplay13Hotplug(&controller,5,3);
+                assert(longPulses==1);
+            }
+            assert(!hardwareAllowed(&controller));
+            puts("PASS HP Envy x360 VBT -> WEX -> Compat dual-version regression");
+            return 0;
+        }
         if(!strcmp(mode,"adln-two")){w.hdmi=3;w.ddc[0]=1;}
         if(strstr(mode,"tc-") || strstr(mode,"alt") || !strcmp(mode,"mixed-fixed-tc")) {
             selected=5;expected=strstr(mode,"alt")?3:4;

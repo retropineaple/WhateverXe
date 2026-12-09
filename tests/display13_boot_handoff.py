@@ -93,6 +93,7 @@ base=base.replace('struct XE {','''struct XE {
  static void wrapDisplay13TCEnableClocks(void*,void*,void*,uint32_t*);
  static void wrapDisplay13TCDisableClocks(void*,void*,void*);
 
+ static void display13SSTPortRecord(void*){}
  static void wrapAlderLakeNSetupWorkLoop(IOService*,IOWorkLoop*);
  static unsigned wrapDisplay13FBEnableIRQ(IOService*){assert(!locked);return 0;}
  static void wrapDisplay13FBDisableIRQ(IOService*){assert(!locked);}
@@ -115,6 +116,7 @@ Display13FBMemory::Readout display13FBInspectMemory(IOService*){return memoryRes
 void adlnFault(bool&f,unsigned){f=true;}
 void display13FBPowerRecord(uint64_t*,unsigned,unsigned,const Display13Power::Result&){}
 void adlnPublishPowerRecord(const char*,uint64_t*){}
+template<class IO> static void display13ComboAdoptRecord(void*,IO&,const AlderLakeN::DisplayReadout&,unsigned){}
 '''
 base=base.replace('static bool display13StopTranscoder(void*){assert(false);return false;}',
                   'static bool display13StopTranscoder(void*);')

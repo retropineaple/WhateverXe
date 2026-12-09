@@ -27,6 +27,9 @@ struct Port {
 struct Ports {
     Status status {Status::Missing};
     uint32_t version {},bytes {},present {},unmapped {},ambiguous {};
+    // Later children for an already-described DDI, ignored like Linux
+    // parse_ddi_ports ("using the first") when the caller opts in.
+    uint32_t duplicates {};
     uint32_t checksum {};
     struct Panel {
         bool valid {},lowSwing {},hobl {};
@@ -143,7 +146,7 @@ inline bool samePanelFacts(const Ports::Panel &a,const Ports::Panel &b) {
 }
 // Optional panel facts must never weaken General Definitions admission or
 // make an unrelated malformed firmware tail reject usable connector facts.
-inline void panelFacts(const uint8_t *b,size_t header,size_t size,Ports &ports,const uint8_t *identity,uint16_t handle) {
+inline void panelFacts(const uint8_t *b,size_t header,size_t size,Ports &ports,const uint8_t *identity,uint16_t handle,bool preferA=false) {
     const uint8_t *options=nullptr,*edp=nullptr,*power=nullptr,*backlight=nullptr;
     size_t optionsSize=0,edpSize=0,powerSize=0,backlightSize=0,ptrSize=0,dataSize=0;
     const uint8_t *ptr=nullptr,*data=nullptr;bool identityDuplicate=false;
@@ -168,8 +171,13 @@ inline void panelFacts(const uint8_t *b,size_t header,size_t size,Ports &ports,c
     if(duplicate || !options || optionsSize<(handle==0x80?2U:1U) ||
        !edp || edpSize<212 || (ports.version>=232 && (!power || powerSize<56)))return;
     unsigned internal=PortCount;
+    // Shared multi-SKU VBTs can describe internal DP on both Combo A and B.
+    // With preferA, DDI A is the panel; the caller must still prove the live
+    // firmware route before using it.
+    const bool aPanel=preferA && (ports.present&1) && ports.port[0].internal() && ports.port[0].dp();
     for(unsigned d=0;d<PortCount;++d)if((ports.present&(1U<<d)) &&
         ports.port[d].internal() && ports.port[d].dp()) {
+        if(aPanel){internal=0;break;}
         if(internal!=PortCount)return; // no guessed panel/connector association
         internal=d;
     }
@@ -214,7 +222,7 @@ inline uint32_t ddi(Family family,uint32_t dvo) {
     }
     return PortCount;
 }
-inline Ports parse(const void *data,size_t length,Family family,const uint8_t *identity=nullptr) {
+inline Ports parse(const void *data,size_t length,Family family,const uint8_t *identity=nullptr,bool firstWins=false) {
     Ports r;
     if(!data || !length)return r;
     if(displayAdapter(family)==DisplayAdapter::Unknown){r.status=Status::Platform;return r;}
@@ -262,14 +270,17 @@ inline Ports parse(const void *data,size_t length,Family family,const uint8_t *i
             // Identical wire records carry no competing ownership. Preserve
             // every byte (including the native handle) when deciding equality.
             if(!memcmp(records[d],c,stride))continue;
-            r.status=Status::Conflict;return r;
+            if(!firstWins){r.status=Status::Conflict;return r;}
+            ++r.duplicates;continue;
         }
         records[d]=c;if((type&0x1004)==0x1004)panelHandle=u16(c);
         auto &q=r.port[d];q.type=type;q.dvo=c[16];q.ddc=c[19];q.aux=c[25];q.flags=c[23];q.capabilities=c[33];q.hdmiPreset=c[7]&31;
         r.present|=1U<<d;
         if(!q.fixedTMDS())r.ambiguous|=1U<<d;
     }
-    r.status=Status::Valid;panelFacts(b,bh,bs,r,identity,panelHandle);return r;
+    r.status=Status::Valid;
+    if(firstWins && (r.present&1) && r.port[0].internal() && r.port[0].dp())panelHandle=u16(records[0]);
+    panelFacts(b,bh,bs,r,identity,panelHandle,firstWins);return r;
 }
 // OpRegion acquisition descriptor, kept pure for malformed/overflow testing.
 struct Region {uint64_t address {};uint32_t bytes {},inlineBytes {};bool valid {};};
